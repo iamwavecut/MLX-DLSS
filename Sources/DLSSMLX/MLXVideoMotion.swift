@@ -57,6 +57,24 @@ public final class MLXVideoMotion: @unchecked Sendable {
        (reliableFraction < 0.15 && warpedLumaError > 0.12))
   }
 
+  private init(vectors: MLXArray, confidence: MLXArray, reset: Bool, reliableFraction: Float, warpedLumaError: Float) {
+    self.vectors = vectors; self.confidence = confidence; self.reset = reset
+    self.reliableFraction = reliableFraction; self.warpedLumaError = warpedLumaError
+  }
+
+  /// The same motion at another source extent, so renderers at different sizes can share
+  /// one optical-flow estimate. Vectors are normalized UV offsets, so only their sampling
+  /// grid changes; confidence keeps nearest sampling, as in the temporal backend. The
+  /// scene-cut statistics are carried over unchanged.
+  public func resampled(width: Int, height: Int) -> MLXVideoMotion {
+    if vectors.dim(2) == width && vectors.dim(1) == height { return self }
+    let v = Self.resize(vectors, width: width, height: height, nearest: false)
+    let c = Self.resize(confidence, width: width, height: height, nearest: true)
+    eval(v, c)
+    return MLXVideoMotion(vectors: v, confidence: c, reset: reset,
+                          reliableFraction: reliableFraction, warpedLumaError: warpedLumaError)
+  }
+
   static func resize(_ input: MLXArray, width: Int, height: Int, nearest: Bool) -> MLXArray {
     if input.dim(2) == width && input.dim(1) == height { return input }
     let params = MLXArray([UInt32(input.dim(2)), UInt32(input.dim(1)), UInt32(input.dim(3)),
