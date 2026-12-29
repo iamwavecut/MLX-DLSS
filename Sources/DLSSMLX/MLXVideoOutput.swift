@@ -129,9 +129,17 @@ final class MLXVideoComposition {
     strengths = MLXArray([options.detailStrength, options.colourStrength])
   }
 
-  func callAsFunction(_ rendered: MLXArray, source: MLXArray) -> MLXArray {
+  /// Below native resolution, resize the network's correction and add it to
+  /// the original source. An identity render retains every source pixel.
+  func callAsFunction(_ rendered: MLXArray, source: MLXArray, networkInput: MLXArray? = nil) -> MLXArray {
     precondition(source.shape == [1, options.height, options.width, 3])
-    let display = resample(rendered, width: options.width, height: options.height)
+    let display: MLXArray
+    if let networkInput, rendered.dim(1) < options.height || rendered.dim(2) < options.width {
+      let correction = resample(rendered - networkInput, width: options.width, height: options.height)
+      display = clip(source + correction, min: 0, max: 1)
+    } else {
+      display = resample(rendered, width: options.width, height: options.height)
+    }
     if options.detailStrength == 1, options.colourStrength == 1 { return display }
     let horizontal = Self.blurHorizontal(
       [display, source, gaussian], grid: (source.size, 1, 1), threadGroup: (256, 1, 1),
@@ -160,13 +168,14 @@ final class MLXVideoComposition {
     var result = frame
     for (axis, extent) in [(2, width), (1, height)] where result.shape[axis] != extent {
       let inputExtent = result.shape[axis]
-      // One plan per axis: this object processes a fixed video resolution.
+      // Keep downsampling and reconstruction plans separate for video.
+      let key = inputExtent > extent ? axis : -axis
       let plan: (bounds: MLXArray, weights: MLXArray)
-      if let cached = resizePlans[axis], cached.input == inputExtent, cached.output == extent {
+      if let cached = resizePlans[key], cached.input == inputExtent, cached.output == extent {
         plan = (cached.bounds, cached.weights)
       } else {
         plan = Self.lanczosPlan(input: inputExtent, output: extent)
-        resizePlans[axis] = (inputExtent, extent, plan.bounds, plan.weights)
+        resizePlans[key] = (inputExtent, extent, plan.bounds, plan.weights)
       }
       var resizedShape = result.shape
       resizedShape[axis] = extent

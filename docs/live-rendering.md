@@ -40,9 +40,14 @@ evaluated the output. It excludes capture, input conversion and presentation.
 
 Await each call before you submit the next frame to keep every frame. For
 live capture, submit in capture order and use the original frame indices.
-A gap, a change in size, stream ID or motion source, or a scene cut clears
-history. Pass `.seek` or `.sceneCut` in the frame context when the host
+A gap, a scene cut or a change in size, stream ID, motion source or processing
+scale clears history. Pass `.seek` or `.sceneCut` in the frame context when the host
 knows about a discontinuity. A style or intensity change keeps history.
+
+To [trade model detail for speed](performance.md#lower-resolution-rendering),
+declare the Swift input with `var` and set `input.processingScale = 0.5`
+before submission. The default is 1. Keep depth, motion and masks at source
+resolution. The session returns a full-size frame.
 
 | Motion input | Data to supply |
 | --- | --- |

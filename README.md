@@ -127,7 +127,7 @@ audio. Existing output files are preserved. [More options and APIs](docs/embeddi
 | Rendering control | Default | Effect |
 | --- | --- | --- |
 | `--profile` | `natural` for images, `standard` for video | `standard`, `natural`, `cinematic`, `neutral` |
-| `--processing-scale` | `1` | More detail at higher cost; range 1–4 |
+| `--processing-scale` | `1` | 0.25–4 in native media. Below 1 the network works at a [lower resolution](docs/performance.md#lower-resolution-rendering). |
 | `--detail-strength` | `1` | Strength of fine changes; range 0–8 |
 | `--colour-strength` | `1` | Strength of broad colour changes; range 0–4 |
 | `--intensity` | `1` | Overall effect strength; 0 bypasses it |
@@ -179,7 +179,8 @@ The video sample has 228 frames at 512×384, detail strength 2: **11.33–12.36 
 including startup, motion, decode and encode. The 1080p clip has 60 frames:
 HT 9.59–9.69 s (12.18 s at `0ca2dea`), small 5.91–6.05 s.
 Desktop load affects timings.
-See [measurements and experiments](docs/embedding.md#performance),
+See [paired Metal benchmarks and profiling](docs/performance.md),
+[measurements and experiments](docs/embedding.md#performance),
 [FG benchmarks](docs/frame-generation.md#speed) and [parity limits](docs/recovery-notes.md).
 
 ## Docs and development

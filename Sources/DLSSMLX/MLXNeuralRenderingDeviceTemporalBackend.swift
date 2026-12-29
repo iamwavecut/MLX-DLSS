@@ -142,16 +142,16 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
     defer { nativeFrameInFlight = false }
     guard let options = outputOptions ?? videoOutput?.options,
       frame.width == options.width, frame.height == options.height,
-      processingScale.isFinite, (1...4).contains(processingScale),
+      processingScale.isFinite, (0.25...4).contains(processingScale),
       intensity.map({ $0.isFinite && (0...2).contains($0) }) ?? true
-    else { throw MLXMediaError("Native rendering requires matching video output dimensions and scale 1...4") }
+    else { throw MLXMediaError("Native rendering requires matching video output dimensions and scale 0.25...4") }
     if nativeCompositionOptions != options {
       nativeComposition = MLXVideoComposition(options: options)
       nativeCompositionOptions = options
     }
     let composition = nativeComposition!
-    let width = Int((Float(frame.width) * processingScale).rounded(.toNearestOrEven))
-    let height = Int((Float(frame.height) * processingScale).rounded(.toNearestOrEven))
+    let width = max(1, Int((Float(frame.width) * processingScale).rounded(.toNearestOrEven)))
+    let height = max(1, Int((Float(frame.height) * processingScale).rounded(.toNearestOrEven)))
     let color = composition.resample(frame.array, width: width, height: height)
     if nativeGuides?.width != width || nativeGuides?.height != height {
       nativeGuides = (width, height, MLXArray.zeros([1, height, width, 2]),
@@ -183,7 +183,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
       retainedFrame = RetainedFrame(stages: stages, source: frame.array, processingScale: processingScale,
         intensity: intensity ?? controlMaskIntensity)
     }
-    let composed = composition(result.output, source: frame.array)
+    let composed = composition(result.output, source: frame.array, networkInput: color)
     return evaluated ? MLXVideoFrame(composed) : MLXVideoFrame(scheduling: composed)
   }
 
@@ -191,7 +191,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
   /// native frame; nil until a native frame has been rendered.
   public func recomposeLastFrame(outputOptions options: MLXVideoOutputOptions) throws -> MLXVideoFrame? {
     guard let retained = retainedFrame else { return nil }
-    return MLXVideoFrame(try nativeComposition(for: options, source: retained.source)(retained.stages.postprocessed, source: retained.source))
+    return MLXVideoFrame(try nativeComposition(for: options, source: retained.source)(retained.stages.postprocessed, source: retained.source, networkInput: retained.stages.color))
   }
 
   /// The effect intensity re-applied to the last native frame's retained head
@@ -212,7 +212,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
       postprocessed: output)
     retained.intensity = intensity
     retainedFrame = retained
-    return MLXVideoFrame(try nativeComposition(for: options, source: retained.source)(output, source: retained.source))
+    return MLXVideoFrame(try nativeComposition(for: options, source: retained.source)(output, source: retained.source, networkInput: stages.color))
   }
 
   private func nativeComposition(for options: MLXVideoOutputOptions, source: MLXArray) throws -> MLXVideoComposition {
