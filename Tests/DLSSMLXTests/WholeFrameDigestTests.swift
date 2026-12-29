@@ -17,6 +17,12 @@ final class WholeFrameDigestTests: XCTestCase {
     guard environment["MLXDLSS_PERF_SPIKE"] == "1", let path = environment["MLXDLSS_LOGICAL_WEIGHTS"] else {
       throw XCTSkip("MLXDLSS_PERF_SPIKE=1 and MLXDLSS_LOGICAL_WEIGHTS")
     }
+    if environment["MLXDLSS_NATIVE_E4M3"] == "1" {
+      XCTAssertTrue(NeuralRenderingNativeE4M3.enabled, "Native E4M3 is unavailable")
+    }
+    if environment["MLXDLSS_TENSOR_GLOBAL"] == "1" {
+      XCTAssertTrue(NeuralRenderingTensorGlobalAttention.enabled, "TensorOps global attention is unavailable")
+    }
     if environment["MLXDLSS_TENSOR_OPS_FFN"] == "1" {
       XCTAssertTrue(NeuralRenderingFusedBranchedFeedForward.isEnabled &&
         NeuralRenderingFusedBranchedFeedForward.tensorOpsEnabled, "Requested TensorOps FFN is unavailable")

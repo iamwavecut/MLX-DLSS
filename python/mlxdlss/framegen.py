@@ -210,7 +210,7 @@ class FrameGenerator:
                 x = x[None]
         else:
             arr = np.asarray(frame)
-            x = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)[None]
+            x = torch.from_numpy(np.require(arr, requirements=["C", "W"])).permute(2, 0, 1)[None]
         # Normalize before converting to the model precision, for NumPy and torch alike.
         if x.dtype == torch.uint8:
             return (x.to(self.device, torch.float32) / 255.0).to(self.dtype)
