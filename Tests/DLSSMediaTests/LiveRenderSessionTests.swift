@@ -54,6 +54,29 @@ final class LiveRenderSessionTests: XCTestCase, @unchecked Sendable {
     catch is MLXMediaError {}
   }
 
+  func testExternalOneEstimateForTwoLiveSizes() async throws {
+    guard let path = ProcessInfo.processInfo.environment["MLXDLSS_NEURAL_RENDERING_PACKAGE"] else {
+      throw XCTSkip("Set MLXDLSS_NEURAL_RENDERING_PACKAGE")
+    }
+    let frames = try [rgb(0.35), rgb(0.35, width: 96, height: 96)]
+    let sessions = try frames.map { _ in try LiveRenderSession(packageURL: URL(fileURLWithPath: path)) }
+    let flow = try NativeOpticalFlow(width: 64, height: 64)
+    for index in 0...1 {
+      let estimate = try await flow.prepare(frames[0], index: index, sceneCutThreshold: 0.3)
+      XCTAssertEqual(estimate == nil, index == 0)
+      for (session, frame) in zip(sessions, frames) {
+        let field = try estimate?.resampled(width: frame.width, height: frame.height)
+        let input = LiveRenderInput(frame: frame, context: .init(streamID: 1, frameIndex: UInt64(index)),
+          motion: .shared(field))
+        let result = try await session.submit(input)
+        let output = try XCTUnwrap(result)
+        XCTAssertEqual(output.historyReset, index == 0)
+        XCTAssertEqual(output.frame.width, frame.width)
+      }
+    }
+    for session in sessions { await session.finish() }
+  }
+
   func testExternalLiveControlsGuidesAndDiscontinuities() async throws {
     guard let path = ProcessInfo.processInfo.environment["MLXDLSS_NEURAL_RENDERING_PACKAGE"] else {
       throw XCTSkip("Set MLXDLSS_NEURAL_RENDERING_PACKAGE")

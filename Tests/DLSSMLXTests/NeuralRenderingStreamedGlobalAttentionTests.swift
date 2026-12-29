@@ -6,8 +6,14 @@ import XCTest
 final class NeuralRenderingStreamedGlobalAttentionTests: XCTestCase {
   func testNativeRoundingOnEveryHalf() throws {
     guard #available(macOS 27, *) else { throw XCTSkip("Metal 4.1 required") }
-    guard MLXGPUProfile.current?.deviceGeneration != nil else { throw XCTSkip("Requires an Apple GPU") }
-    XCTAssertTrue(NeuralRenderingNativeE4M3.supported, "E4M3 differs from the half reference or failed to compile")
+    if !NeuralRenderingNativeE4M3.supported {
+      XCTAssertFalse(NeuralRenderingNativeE4M3.enabled)
+      if ProcessInfo.processInfo.environment["MLXDLSS_NATIVE_E4M3"] == "1" {
+        XCTFail("Requested native E4M3 failed the GPU probe")
+      } else {
+        throw XCTSkip("This GPU cannot reproduce the reference E4M3 conversion")
+      }
+    }
   }
 
   func testTensorGlobalAttentionOnPublishedHeads() throws {

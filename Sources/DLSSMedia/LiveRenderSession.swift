@@ -7,7 +7,8 @@ import MLX
 public struct LiveRenderInput: Sendable {
   public enum Motion: Sendable {
     case estimate
-    case shared(MLXVideoMotion)
+    /// Pass nil for the first frame from a shared estimator.
+    case shared(MLXVideoMotion?)
     case engine(MLXEngineGuides)
     case zero
   }
@@ -151,7 +152,7 @@ private actor LiveRenderer {
       $0.context.streamID != context.streamID || $0.context.frameIndex == UInt64.max ||
         $0.context.frameIndex + 1 != context.frameIndex || $0.source != source || $0.size != size
     } ?? true
-    let reset = discontinuous || context.discontinuity != nil
+    let reset = discontinuous || context.discontinuity != nil || (source == .shared && motion == nil)
     if previous?.size != size || source != .estimate { flow = nil }
     // A failed frame may have advanced the flow estimator. Force a fresh pair on retry.
     previous = nil
@@ -162,7 +163,7 @@ private actor LiveRenderer {
         sceneCutThreshold: threshold)
     }
     let actual = NeuralRenderFrameContext(streamID: context.streamID, frameIndex: context.frameIndex,
-      discontinuity: context.discontinuity ?? (discontinuous ? .explicit : nil))
+      discontinuity: context.discontinuity ?? (reset ? .explicit : nil))
     var result = try await backend.renderVideoFrame(frame, motion: motion, context: actual,
       outputOptions: size, featureControls: controls, intensity: input.intensity, engineGuides: guides)
     if let mask = input.protectionMask { result = try result.protecting(mask, original: frame) }

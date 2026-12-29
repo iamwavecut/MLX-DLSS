@@ -51,6 +51,11 @@ knows about a discontinuity. A style or intensity change keeps history.
 | `.engine(guides)` | Two float32 UV offsets and one float32 depth per pixel, in separate packed planes. |
 | `.zero` | No movement. Use this for reproducible comparisons. |
 
+Pass `.shared(nil)` for the first frame from a shared estimator. Keep that
+estimator on the capture stream to prepare motion while an earlier frame
+renders. The built-in `.estimate` mode runs flow and inference in sequence
+on the session worker. Reset an external estimator after a seek or a gap.
+
 For `MLXEngineGuides`, use the source width and height. The offsets point
 from the current pixel to its position in the previous frame. Divide pixel
 offsets by the source width and height. The runtime clamps offsets to

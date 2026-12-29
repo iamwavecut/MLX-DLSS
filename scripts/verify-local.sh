@@ -47,7 +47,7 @@ if [[ -n "$python" ]]; then
       fi
     done
   fi
-  (cd python && "$python" -m unittest discover -s tests -t . -p 'test_*.py')
+  "$python" -m unittest discover -s python/tests -t python -p 'test_*.py'
 else
   echo "python tests: skipped (set MLXDLSS_PYTHON or create .venv)" >&2
 fi

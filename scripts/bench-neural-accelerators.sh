@@ -41,6 +41,8 @@ MLXDLSS_PREPARE_SKIP_SWIFT_BUILD=1 MLXDLSS_BUILD_CONFIGURATION=release \
   scripts/prepare-mlx-metallib.sh "$bin_path" "$bin_path/DLSSMLXTests.xctest/Contents/MacOS" >/dev/null
 bundle="$bin_path/DLSSMLXTests.xctest"
 
+# Keep a bare reference independent of switches exported by the calling shell.
+unset MLXDLSS_NATIVE_E4M3 MLXDLSS_TENSOR_GLOBAL MLXDLSS_TENSOR_OPS_FFN MLX_METAL_GPU_ARCH
 device_json="$("$bin_path/mlxdlss" device)"
 echo "device: $device_json"
 
@@ -82,6 +84,11 @@ for spec in "${configs[@]}"; do
   IFS=';' read -r -a assignments <<<"${spec#*=}"
   for assignment in "${assignments[@]}"; do
     [[ "$assignment" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || exit 64
+    key="${assignment%%=*}"
+    case "$key" in
+      MLXDLSS_LOGICAL_WEIGHTS|MLXDLSS_DIGEST_*|MLXDLSS_PERF_*) echo "Set $key once for all runs" >&2; exit 64 ;;
+      MLXDLSS_*|MLX_*) unset "$key" ;;
+    esac
   done
 done
 check_output() {
