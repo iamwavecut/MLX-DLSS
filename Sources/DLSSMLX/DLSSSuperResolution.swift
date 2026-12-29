@@ -73,6 +73,7 @@ public final class DLSSSuperResolver {
   private let weights: [String: MLXArray]
   private let postprocess: MLXFast.MLXFastKernel
   private var history: (color: MLXArray, luma: MLXArray, hidden: MLXArray)?
+  private let historyType: DType
   private var dimensions: [Int] = []
   private var frameIndex = 0
 
@@ -115,13 +116,28 @@ public final class DLSSSuperResolver {
     weights = prepared
     let specialize = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_BINDINGS"] != "0"
     let body = specialize ? Self.specializeBindings(sections[1]) : sections[1]
+    let compact = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_HALF_HISTORY"] != "0"
+    historyType = compact ? .float16 : .float32
+    let name = specialize ? "mlxdlss_sr_reconstruct_bound_v1" : "mlxdlss_sr_reconstruct_v1"
     postprocess = MLXFast.metalKernel(
-      name: specialize ? "mlxdlss_sr_reconstruct_bound_v1" : "mlxdlss_sr_reconstruct_v1",
+      name: compact ? name + "_half" : name,
       inputNames: [
         "net", "params", "filter", "color", "previousColor", "previousLuma", "motion", "depth",
         "dims",
       ],
-      outputNames: ["rgb", "history", "luma", "hidden"], source: body, header: sections[0])
+      outputNames: ["rgb", "history", "luma", "hidden"], source: body,
+      header: compact ? Self.halfHistoryHeader(sections[0]) : sections[0])
+  }
+
+  /// The verified shader already writes half history. Load it directly and
+  /// promote samples to float before any interpolation or filter arithmetic.
+  static func halfHistoryHeader(_ header: String) -> String {
+    var result = header.replacingOccurrences(of: "const device float* previous", with: "const device half* previous")
+    for name in ["pointRead", "linearRead", "gatherRead"] {
+      result = result.replacingOccurrences(of: "float4 \(name)(const device float* t,",
+        with: "template <typename T> float4 \(name)(const device T* t,")
+    }
+    return result
   }
 
   public func reset() {
@@ -167,7 +183,8 @@ public final class DLSSSuperResolver {
     dimensions = geometry
     let first = history == nil
     let previous =
-      history ?? (zeros([hh, hw, 4]), zeros([hh * 2, hw * 2, 1]), zeros([nh, nw, 4]))
+      history ?? (zeros([hh, hw, 4], dtype: historyType), zeros([hh * 2, hw * 2, 1], dtype: historyType),
+        zeros([nh, nw, 4], dtype: historyType))
     let color = concatenated(
       [clip(rgb.asType(.float32), min: 0, max: 1), ones([1, h, w, 1])], axis: 3
     ).squeezed(axis: 0)
@@ -196,7 +213,7 @@ public final class DLSSSuperResolver {
       outputShapes: [[oh, ow, 4], [hh, hw, 4], [hh * 2, hw * 2, 1], [nh, nw, 4]],
       outputDTypes: [.float32, .float16, .float16, .float16], initValue: 0)
     measure("reconstruct", output[0])
-    history = (output[1].asType(.float32), output[2].asType(.float32), output[3].asType(.float32))
+    history = (output[1].asType(historyType), output[2].asType(historyType), output[3].asType(historyType))
     frameIndex = (frameIndex + 1) % 8
     let result = contiguous(output[0][0..., 0..., 0..<3].expandedDimensions(axis: 0))
     eval(result, history!.color, history!.luma, history!.hidden)
@@ -513,7 +530,12 @@ public final class DLSSSuperResolver {
           p=clamp(p,int2(0),int2(size)-1);
           return ((const device float4*)image)[p.y*size.x+p.x];
       }
-      float4 sr_linear(const device float* image, float2 p, uint2 size) {
+      float4 sr_point(const device half* image, int2 p, uint2 size) {
+          p=clamp(p,int2(0),int2(size)-1);
+          return float4(((const device half4*)image)[p.y*size.x+p.x]);
+      }
+      template <typename T>
+      float4 sr_linear(const device T* image, float2 p, uint2 size) {
           p-=0.5f; int2 i=int2(floor(p)); float2 t=rint((p-float2(i))*256.f)/256.f;
           return mix(mix(sr_point(image,i,size),sr_point(image,i+int2(1,0),size),t.x),
                      mix(sr_point(image,i+int2(0,1),size),sr_point(image,i+1,size),t.x),t.y);

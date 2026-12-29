@@ -204,3 +204,65 @@ Replace the SR package with `--vsr-weights weights/vsr.safetensors` for VSR.
   1080p-to-4K video exports, zero motion took 156.33 → 135.27 ms per input
   frame. Automatic motion was roughly flat at 184.12 → 185.87 ms.
   Set `MLXDLSS_SR_BINDINGS=0` to use the original bindings.
+
+## Shared frame work
+
+These measurements compare native release builds with v0.2.0 on one
+M2 Max. Export times include setup, decoding and encoding. Stage timers
+can overlap, so their sum can exceed elapsed time.
+
+- Standalone temporal SR reads the next frame and estimates motion while
+  the current frame upscales and the preceding result goes to the writer.
+  History advances in order. With automatic motion and ProRes output,
+  four interleaved pairs gave median times of 68.77 → 57.84 ms per input
+  at 854×478 (24 frames) and 157.45 → 118.58 ms at 1920×1080 (15 frames).
+  Decoded frame hashes, timestamps and reset counts matched. VSR and zero
+  motion stay sequential by default. Set `MLXDLSS_SR_PIPELINE=0` to
+  serialize SR or `1` to test overlap on a standalone upscaler.
+- The SR shader produces half-precision history. Keeping it in that format
+  saves 136.9 MB for 1080p input. Samples are promoted before filtering.
+  The external-weight test compares all eight phases and a reset with the
+  float history path. Set `MLXDLSS_SR_HALF_HISTORY=0` to isolate the change.
+- For one pair, FG computes box means and photometric error once. At 3×
+  and 4× it shares the phase-independent dot products of the first
+  convolution. Four interleaved runs of 24 warm iterations at 1080p gave
+  median network times of 20.39 → 17.87 ms at 3× and 29.94 → 25.58 ms
+  at 4×. Every output PNG matched. In short 12-frame ProRes jobs, 4×
+  at 1126×638 took 45.31 → 48.82 ms per input despite faster inference.
+  Set `MLXDLSS_FG_SHARED_PAIR=0` to expand the pair again.
+
+In separate Metal System Traces of 12 ProRes frames at 1080p, peak Metal
+allocation dropped from 3,514 to 3,103 MB for zero-motion SR and from
+1,074 to 775 MB for FG 4×. These are allocator peaks for the process.
+
+The optional `MLXDLSS_FG_AUTOTUNE=1` times four first-layer layouts on
+an 864×480 probe. It rejects layouts that change any half bits on the
+probe and stores the fastest median in user defaults by device, GPU
+architecture, OS version and phase count. The first call pays for tuning.
+The default uses fixed layouts with dynamic dimensions. Compiling a
+separate Metal variant per padded width cost about 56 ms for the first
+call and gave no consistent advantage over the dynamic kernel.
+
+To compare export paths, use distinct destinations and alternate the
+two builds. Test the experimental motion path by running the same command
+with `--reuse-fg-motion off` and `on`. Check edges exposed by moving
+objects, scene cuts and small text. Compare decoded frames against a
+high-frame-rate source if available.
+
+```bash
+.build/release/mlxdlss process-video input.mov --output joint.mov \
+  --sr-model weights/dlss-sr.srmodel --framegen-weights weights/framegen.safetensors \
+  --factor 4 --upscale-originals-only on --reuse-fg-motion on \
+  --audio off --codec prores
+```
+
+For this optional path, two 640×360 clips each supplied 12 originals
+and 33 withheld timestamps. Four exports per mode gave 114.39 → 76.84
+and 110.89 → 74.11 ms per input frame, including startup. On the first
+clip, mean PSNR against the higher-rate reference after ProRes export
+rose from 23.36 to 23.80 dB, but mean absolute change in the RGB error
+between adjacent frames rose from 16.76 to 17.02 on a 0–255 scale.
+On the synthetic clip, mean error in newly exposed regions was 10.24
+with automatic motion, 10.22 with FG and 10.23 with zero motion. Both
+motion estimators detected three cuts in a separate clip. These small
+samples do not establish which estimator works best on other content.

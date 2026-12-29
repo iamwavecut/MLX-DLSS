@@ -73,6 +73,16 @@ final class DLSSSuperResolutionTests: XCTestCase {
     }
   }
 
+  func testHalfHistoryHeaderKeepsCurrentFrameInFloat() {
+    let pointers = "const device float* previousColor, const device float* previousLuma, const device float* color"
+    let header = DLSSSuperResolver.halfHistoryHeader(pointers)
+    XCTAssertEqual(header, "const device half* previousColor, const device half* previousLuma, const device float* color")
+    for name in ["pointRead", "linearRead", "gatherRead"] {
+      XCTAssertEqual(DLSSSuperResolver.halfHistoryHeader("float4 \(name)(const device float* t,"),
+        "template <typename T> float4 \(name)(const device T* t,")
+    }
+  }
+
   func testReconstructionSpecializesOnlyFixedResourceBindings() {
     func load(_ offset: Int) -> String {
       "ulong(*((const device ulong*)(params+((rd7+(\(offset)))+0)-65536ul)))"

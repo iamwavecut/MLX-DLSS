@@ -359,6 +359,62 @@ final class FrameGenerationBatchTests: XCTestCase, @unchecked Sendable {
 
   private func maxDiff(_ a: MLXArray, _ b: MLXArray) -> Float { abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self) }
 
+  func testSharedStemRetainsEveryHalfBitWithPadding() throws {
+    let weights = synthetic(seed: 87, scale: 0.6)
+    let layer = FrameGenerationFusedConv.Layer(weight: weights["block0.stem0.weight"]!,
+      bias: weights["block0.stem0.bias"]!)
+    for (h, w) in [(17, 33), (97, 63)] {
+      let a = random([1, h, w, 3], seed: 33), b = random([1, h, w, 3], seed: 41)
+      for phases: [Float] in [[0.33, 0.67], [0.75, 0.123, 0.5]] {
+        let shape = [phases.count, h, w, 3]
+        let shared = FrameGenerator.block0Input(a, b, phases: MLXArray(phases))
+        let expanded = FrameGenerator.block0Input(broadcast(a, to: shape), broadcast(b, to: shape), phases: MLXArray(phases))
+        XCTAssertTrue(arrayEqual(shared, expanded).item(Bool.self))
+        let expected = FrameGenerationFusedConv.apply(expanded, layer, activation: true, pool: true)
+        for lanes in [2, 4, 8] {
+          let result = FrameGenerationPhaseStem.apply(shared, layer, lanes: lanes)
+          XCTAssertTrue(arrayEqual(result.view(dtype: .uint16), expected.view(dtype: .uint16)).item(Bool.self))
+        }
+      }
+    }
+  }
+
+  func testTunerPersistsOneValidLayoutAcrossSizes() throws {
+    let weights = synthetic(seed: 27)
+    let layer = FrameGenerationFusedConv.Layer(weight: weights["block0.stem0.weight"]!,
+      bias: weights["block0.stem0.bias"]!)
+    let suite = UUID().uuidString
+    let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let profile = try XCTUnwrap(MLXGPUProfile.current)
+    let choice = FrameGenerationPhaseStem.select(batch: 2, layer: layer, profile: profile, defaults: store)
+    XCTAssertTrue([0, 2, 4, 8].contains(choice))
+    let entries = try XCTUnwrap(store.persistentDomain(forName: suite))
+    XCTAssertEqual(entries.count, 1)
+    let key = try XCTUnwrap(entries.keys.first)
+    XCTAssertEqual(entries[key] as? Int, choice)
+    let alternate = choice == 0 ? 2 : 0
+    store.set(alternate, forKey: key)
+    XCTAssertEqual(FrameGenerationPhaseStem.select(batch: 2, layer: layer, profile: profile, defaults: store), alternate)
+  }
+
+  func testFGEndpointDirectionConfidenceAndCuts() {
+    let black = MLXVideoFrame(MLXArray.zeros([1, 21, 33, 3]))
+    let white = MLXVideoFrame(MLXArray.ones([1, 21, 33, 3]))
+    // A and B sample two input pixels apart. The backward displacement is -2.
+    for n in 1...3 {
+      let offsets = MLXArray([Float(-0.5), 0, 0.5, 0, 0, 0, 0, 0])
+      let p = broadcast(offsets, to: [n, 16, 32, 8]).asType(n == 2 ? .float32 : .float16)
+      let same = FramePairPrediction(previous: black, current: black, prediction: p).motion(sceneCutThreshold: 0.3)
+      XCTAssertFalse(same.reset)
+      XCTAssertEqual(same.vectors[0, 10, 12, 0].item(Float.self), -2.0 / 33, accuracy: 1e-6)
+      XCTAssertEqual(same.vectors[0, 10, 0, 0].item(Float.self), 0)
+      let cut = FramePairPrediction(previous: black, current: white, prediction: p)
+      XCTAssertTrue(cut.motion(sceneCutThreshold: 0.3).reset)
+      XCTAssertFalse(cut.motion(sceneCutThreshold: 0).reset)
+    }
+  }
+
   func testUpscaledInterpolationUsesLowResolutionMotion() async throws {
     let weights = synthetic(seed: 55, scale: 0.4)
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).safetensors")

@@ -97,6 +97,9 @@ public actor NativeMediaPreview {
 
   public func render(_ request: MediaPreviewRequest) async throws -> MediaPreviewResult {
     guard !busy else { throw MLXMediaError("Submit preview requests sequentially") }
+    guard !request.options.reuseFrameGenerationMotion else {
+      throw MLXMediaError("Reusing frame generation motion is only available for video export")
+    }
     guard request.time.isFinite, request.time >= 0 else { throw MLXMediaError("Invalid preview time") }
     if request.options.renderingModel != nil || request.options.superResolutionWeights != nil || request.options.dlssSuperResolutionModel != nil {
       try request.options.validate()
