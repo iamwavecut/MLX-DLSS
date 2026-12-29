@@ -1,6 +1,7 @@
 import CoreVideo
 import DLSSMLX
 import Foundation
+import IOSurface
 import MLX
 import VideoToolbox
 import XCTest
@@ -8,12 +9,28 @@ import XCTest
 @testable import DLSSMLX
 
 final class NativeOpticalFlowTests: XCTestCase, @unchecked Sendable {
+  func testFlowPoolKeepsLiveSurfacesDistinct() throws {
+    let format = kCVPixelFormatType_TwoComponent16Half
+    let pool = try XCTUnwrap(NativePixelBuffers.Pool(width: 160, height: 120, format: format))
+    let frames = try (0..<5).map { _ in
+      try NativePixelBuffers.make(width: 160, height: 120, format: format, pool: pool)
+    }
+    let ids = try frames.map { frame in
+      IOSurfaceGetID(try XCTUnwrap(CVPixelBufferGetIOSurface(frame.buffer)).takeUnretainedValue())
+    }
+    XCTAssertEqual(Set(ids).count, frames.count)
+    let other = try NativePixelBuffers.make(width: 240, height: 135, format: format, pool: pool)
+    XCTAssertEqual(other.width, 240)
+    XCTAssertEqual(other.height, 135)
+  }
+
   func testVideoToolboxDirectionAndUnitsAtNonNativeExtent() async throws {
     guard #available(macOS 15.4, *), VTOpticalFlowConfiguration.isSupported else {
       throw XCTSkip("VideoToolbox optical flow is unavailable")
     }
     do {
       try await checkTranslation(mode: .videoToolbox)
+      try await checkTranslation(mode: .videoToolbox, width: 640, height: 480)
     } catch let error as VTFrameProcessorError where error.code == .initializationFailed {
       throw XCTSkip("VideoToolbox cannot start its hardware processing pipeline")
     }
@@ -49,8 +66,7 @@ final class NativeOpticalFlowTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(horizontal.sorted()[horizontal.count / 2], -8, accuracy: 0.7)
   }
 
-  private func checkTranslation(mode: MediaMotion) async throws {
-    let width = 512, height = 384
+  private func checkTranslation(mode: MediaMotion, width: Int = 512, height: Int = 384) async throws {
     let estimator = try NativeOpticalFlow(width: width, height: height, mode: mode)
     XCTAssertTrue([MediaMotion.videoToolbox.rawValue, MediaMotion.vision.rawValue].contains(estimator.backend))
     let previous = try Self.texture(width: width, height: height, dx: 0, dy: 0)

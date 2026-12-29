@@ -58,7 +58,13 @@ final class NativeSuperResolutionTests: XCTestCase, @unchecked Sendable {
     let folder = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: folder) }
     let input = folder.appendingPathComponent("clip.mov")
-    var options = MediaProcessingOptions(dlssSuperResolutionModel: URL(fileURLWithPath: path))
+    let package = folder.appendingPathComponent("copy.srmodel")
+    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: false)
+    for name in ["manifest.json", "postprocess.metal", "weights.safetensors"] {
+      let source = URL(fileURLWithPath: path).appendingPathComponent(name)
+      try Data(contentsOf: source).write(to: package.appendingPathComponent(name))
+    }
+    var options = MediaProcessingOptions(dlssSuperResolutionModel: package)
     options.codec = .prores
     options.includeAudio = false
     let writer = try NativeVideoWriter(url: input, width: 96, height: 64, frameRate: 10, options: options, hasAudio: false)
@@ -94,6 +100,14 @@ final class NativeSuperResolutionTests: XCTestCase, @unchecked Sendable {
       if let expected { XCTAssertEqual(expected, frames) }
       expected = frames
     }
+    // A replacement at the same URL must be revalidated, even with a warm cache.
+    try Data("{}".utf8).write(to: package.appendingPathComponent("manifest.json"), options: .atomic)
+    let replaced = folder.appendingPathComponent("replaced.mov")
+    do {
+      _ = try await processor.processVideo(input: input, output: replaced, options: options)
+      XCTFail("Reused the old model after its package changed")
+    } catch is DecodingError {}
+    XCTAssertFalse(FileManager.default.fileExists(atPath: replaced.path))
   }
 
   func testUpscaleOriginalsWithTemporalSRAndAutomaticMotion() async throws {

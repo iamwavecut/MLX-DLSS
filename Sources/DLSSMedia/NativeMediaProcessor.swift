@@ -1,4 +1,5 @@
 import CoreMedia
+import CryptoKit
 import DLSSCore
 import DLSSMLX
 import Foundation
@@ -19,7 +20,7 @@ public actor NativeMediaProcessor {
   public init() { reuseModels = false }
 
   /// Opt into a single retained set of FG and upscaling models for repeated jobs.
-  /// Treat the files at a given URL as immutable until releaseModels() is called.
+  /// Replacement files at the same URLs invalidate the cache between jobs.
   public init(reuseModels: Bool) { self.reuseModels = reuseModels }
 
   /// Active jobs retain their own models. This only drops the reusable references.
@@ -44,6 +45,7 @@ public actor NativeMediaProcessor {
       let vsr: URL?
       let sr: URL?
       let half: Bool
+      let contents: [SHA256.Digest]
     }
     let key: Key
     let generator: MLXNativeFrameGenerator?
@@ -52,8 +54,18 @@ public actor NativeMediaProcessor {
   }
 
   private func videoModels(for options: MediaProcessingOptions) throws -> VideoModels {
+    // Only the small FG, VSR and SR packages participate in this cache.
+    // Check their contents once per job, including in-place replacements.
+    var files = [URL]()
+    if reuseModels {
+      files = [options.frameGenerationWeights, options.superResolutionWeights].compactMap { $0 }
+      if let sr = options.dlssSuperResolutionModel {
+        files += ["manifest.json", "postprocess.metal", "weights.safetensors"].map { sr.appendingPathComponent($0) }
+      }
+    }
     let key = VideoModels.Key(fg: options.frameGenerationWeights, vsr: options.superResolutionWeights,
-      sr: options.dlssSuperResolutionModel, half: options.precision == .float16)
+      sr: options.dlssSuperResolutionModel, half: options.precision == .float16,
+      contents: try files.map { SHA256.hash(data: try Data(contentsOf: $0, options: .mappedIfSafe)) })
     if let models, models.key == key { return models }
     releaseModels()
     let result = VideoModels(key: key,
@@ -238,7 +250,11 @@ public actor NativeMediaProcessor {
         }
         if renderer == nil && motion?.reset == true { resets += 1 }
         let upscalingStarted = ContinuousClock.now
-        frame = try await dlss.upscale(frame, motion: motion, temporal: options.temporal)
+        if options.upscaleOriginalsOnly {
+          frame = try await dlss.upscale(frame, motion: motion, temporal: options.temporal)
+        } else {
+          frame = try await dlss.upscaleForEncoding(frame, motion: motion, temporal: options.temporal)
+        }
         timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + Self.elapsed(since: upscalingStarted)
       }
       if let upscaler {
@@ -433,7 +449,7 @@ public actor NativeMediaProcessor {
     try Task.checkCancellation()
     let start = ContinuousClock.now
     let result: MLXVideoFrame
-    if let dlss { result = try await dlss.upscale(frame, motion: motion, temporal: temporal) }
+    if let dlss { result = try await dlss.upscaleForEncoding(frame, motion: motion, temporal: temporal) }
     else if let upscaler { result = try await upscaler.upscale(frame) }
     else { throw MLXMediaError("Missing video upscaler") }
     return (result, elapsed(since: start))

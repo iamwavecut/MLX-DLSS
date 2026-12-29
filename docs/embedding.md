@@ -144,12 +144,18 @@ let result = try await processor.processVideo(input: inputURL, output: outputURL
 ```
 
 For repeated jobs, keep one `NativeMediaProcessor(reuseModels: true)`.
-It retains one set of FG and SR or VSR weights by file URL and precision.
+It retains one set of FG and SR or VSR weights by file URL, contents and
+precision. Replacing weights or an SR package file between jobs invalidates
+the cached set. Leave the input files unchanged during an export.
 It can also retain one SR motion estimator for the same dimensions and
 motion mode. A completed or cancelled job clears temporal history. Submit
 one job at a time. Call `await processor.releaseModels()` between jobs to
-free retained models or before replacing weights at the same URLs.
-The default initializer loads fresh models per job.
+free retained models. The default initializer loads fresh models per job.
+
+The macOS app shares a processor within a multi-item export queue. It drops
+the cached models on failure and releases the processor when the queue
+finishes or is cancelled. Previews have a separate lifetime. Set
+`MLXDLSS_QUEUE_CACHE=0` before launch to compare with fresh exports.
 
 For images, omit FG weights and call `processImage`. For a custom frame loop,
 `MLXVideoFrame` imports IOSurface-backed pixel buffers and

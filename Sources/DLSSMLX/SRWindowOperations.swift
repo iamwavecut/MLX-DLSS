@@ -87,12 +87,40 @@ enum SRWindowOperations {
     source: #"""
       const uint i = thread_position_in_grid.x;
       const half4 v = ((const device half4*)input)[i];
-      const float4 t = float4(clamp(v, -2.0h, 2.0h));
+      ((device half4*)output)[i] = half4(sr_activate(v.x), sr_activate(v.y), sr_activate(v.z), sr_activate(v.w));
+      """#, header: activationHeader)
+
+  static let activationHeader = #"""
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    inline half sr_activate(half v) {
+      const float t = float(clamp(v, -2.0h, 2.0h));
       const float a = float(half(as_type<float>(0x3ed306ebu)));
       const float b = float(half(as_type<float>(0x3da60dd6u)));
-      const half4 slope = half4(a - b * abs(t));
-      ((device half4*)output)[i] = v * half4(0.5f + t * float4(slope));
-      """#, header: header)
+      const half slope = half(a - b * abs(t));
+      return v * half(0.5f + t * float(slope));
+    }
+    """#
+
+  /// Map a reflected target coordinate to the original tile, skipping both
+  /// the intermediate image and any out-of-image values of the source tiles.
+  static func rewindow(
+    _ tiles: MLXArray, from source: DLSSSuperResolver.Spec, scale: Int,
+    to target: DLSSSuperResolver.Spec, targetScale: Int
+  ) -> MLXArray {
+    let width = source.width / scale, height = source.height / scale
+    precondition(width == target.width / targetScale && height == target.height / targetScale)
+    let side = 8 / targetScale
+    let shape = [target.gridX * target.gridY, side * side, tiles.dim(-1)]
+    let args = MLXArray([
+      width, height, target.gridX, target.offsetX / targetScale, target.offsetY / targetScale,
+      tiles.dim(-1) / 4, source.gridX, source.offsetX / scale, source.offsetY / scale,
+    ].map(UInt32.init))
+    return windowKernel(
+      [contiguous(tiles), args], template: [("side", side), ("sourceSide", 8 / scale)],
+      grid: (shape.reduce(1, *) / 4, 1, 1), threadGroup: (256, 1, 1),
+      outputShapes: [shape], outputDTypes: [.float16])[0]
+  }
 
   /// Generate reflected coordinates in the same dispatch as the NHWC gather.
   static func windows(_ image: MLXArray, _ s: DLSSSuperResolver.Spec, scale: Int) -> MLXArray {
@@ -104,7 +132,7 @@ enum SRWindowOperations {
         s.offsetY / scale, image.dim(-1) / 4,
       ].map(UInt32.init))
     return windowKernel(
-      [contiguous(image), args], template: [("side", side)],
+      [contiguous(image), args], template: [("side", side), ("sourceSide", 0)],
       grid: (shape.reduce(1, *) / 4, 1, 1), threadGroup: (256, 1, 1),
       outputShapes: [shape], outputDTypes: [.float16])[0]
   }
@@ -120,6 +148,13 @@ enum SRWindowOperations {
       const int x = abs(col - int(args[3])), y = abs(row - int(args[4]));
       const uint sx = min(x, 2 * (int(args[0])-1) - x);
       const uint sy = min(y, 2 * (int(args[1])-1) - y);
-      ((device half4*)output)[index] = ((const device half4*)image)[(sy*args[0]+sx)*c + index%c];
+      uint pixel = sy * args[0] + sx;
+      if (sourceSide != 0) {
+        const uint size = max(uint(sourceSide), 1u);
+        const uint px = sx + args[7], py = sy + args[8];
+        const uint tile = (py / size) * args[6] + px / size;
+        pixel = (tile * size + py % size) * size + px % size;
+      }
+      ((device half4*)output)[index] = ((const device half4*)image)[pixel*c + index%c];
       """#)
 }

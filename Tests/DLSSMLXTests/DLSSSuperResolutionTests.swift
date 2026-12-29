@@ -5,6 +5,47 @@ import XCTest
 @testable import DLSSMLX
 
 final class DLSSSuperResolutionTests: XCTestCase {
+  func testProjectionActivationUsesTheRoundedHalfResult() {
+    MLXRandom.seed(871)
+    for k in Set(DLSSSuperResolver.channels).sorted() {
+      let x = MLXRandom.normal([3, 64, k]).asType(.float16)
+      let w = MLXRandom.uniform(-0.2..<0.2, [k, 4 * k]).asType(.float16)
+      let b = MLXRandom.normal([4 * k]).asType(.float16)
+      let expected = DLSSSuperResolver.referenceActivation(SRProjection.apply(x, w, b))
+      let actual = SRProjection.apply(x, w, b, activate: true)
+      XCTAssertEqual((actual.view(dtype: .uint16) .!= expected.view(dtype: .uint16)).sum().item(Int.self), 0)
+    }
+  }
+
+  func testTileTransfersReflectAgainstTheCroppedSource() {
+    // Give padding independent values. Copying matching windows unchanged
+    // would leak the out-of-bounds output of a previous attention block.
+    MLXRandom.seed(216)
+    for phase in 0..<8 {
+      let specs = DLSSSuperResolver.specifications(width: 288, height: 256, frame: phase)
+      for i in 1..<specs.count {
+        let target = specs[i]
+        for skip in target.stage >= 7 ? [false, true] : [false] {
+          let source = skip ? target : specs[i - 1]
+          let scale = source.stage <= 5 ? 2 : 1
+          let targetScale = !skip && target.stage >= 7 ? 2 : 1
+          let side = 8 / scale
+          let tiles = MLXRandom.normal([source.gridY * source.gridX, side * side, 8]).asType(.float16)
+          let padded = tiles.reshaped(source.gridY, source.gridX, side, side, 8)
+            .transposed(0, 2, 1, 3, 4).reshaped(source.gridY * side, source.gridX * side, 8)
+          let x = source.offsetX / scale, y = source.offsetY / scale
+          let image = padded[y..<(y + source.height / scale), x..<(x + source.width / scale), 0...]
+          let expected = DLSSSuperResolver.referenceWindows(image, target, scale: targetScale)
+          let actual = SRWindowOperations.rewindow(tiles, from: source, scale: scale,
+            to: target, targetScale: targetScale)
+          XCTAssertEqual(actual.shape, expected.shape)
+          XCTAssertEqual((actual.view(dtype: .uint16) .!= expected.view(dtype: .uint16)).sum().item(Int.self), 0,
+            "phase \(phase), stage \(target.stage), skip \(skip)")
+        }
+      }
+    }
+  }
+
   func testRoundedProjectionWithBatchedMatricesAndBiases() {
     MLXRandom.seed(77)
     for (m,k,c) in [(16,640,160), (64,16,32), (64,32,48), (64,64,32), (64,160,640)] {

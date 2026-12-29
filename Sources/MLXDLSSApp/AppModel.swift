@@ -104,7 +104,6 @@ final class AppModel {
   @ObservationIgnored private var sourceWorker: Task<Void, Never>?
   @ObservationIgnored private var pendingSource: (job: MediaJob, time: Double)?
   @ObservationIgnored private var worker: Task<Void, Never>?
-  @ObservationIgnored private let processor = NativeMediaProcessor()
   @ObservationIgnored private let scrubber = MediaLibrary.Scrubber()
 
   /// Set once the user picks a rendering package or network; until then the
@@ -315,6 +314,10 @@ final class AppModel {
       defer { isRunning = false; worker = nil }
       // Let an already submitted preview finish before export claims the GPU.
       await previewWorker?.value
+      // Share a single model set only for this batch of fixed options.
+      // Cancellation and completion both drop the cache when the task exits.
+      let reuse = queued.count > 1 && ProcessInfo.processInfo.environment["MLXDLSS_QUEUE_CACHE"] != "0"
+      let processor = NativeMediaProcessor(reuseModels: reuse)
       for job in queued {
         if Task.isCancelled { break }
         job.state = .running
@@ -344,6 +347,7 @@ final class AppModel {
           job.state = .cancelled
           break
         } catch {
+          await processor.releaseModels()
           job.error = error.localizedDescription
           job.state = .failed
         }
