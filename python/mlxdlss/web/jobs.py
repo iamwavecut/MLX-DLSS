@@ -58,6 +58,9 @@ class Job:
 class JobStore:
     """Job folders under ``root`` plus an in-memory index; thread-safe."""
 
+    # Windows can refuse a replacement while another store has the file open.
+    _metadata_lock = threading.Lock()
+
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -68,7 +71,9 @@ class JobStore:
     def _load(self) -> None:
         for path in sorted(self.root.glob("*/job.json")):
             try:
-                data = json.loads(path.read_text())
+                with self._metadata_lock:
+                    text = path.read_text()
+                data = json.loads(text)
                 data.pop("seconds", None)
                 job = Job(**data)
                 if job.state in ("queued", "running"):
@@ -105,7 +110,16 @@ class JobStore:
         return job
 
     def save(self, job: Job) -> None:
-        (self.folder(job.id) / "job.json").write_text(json.dumps(job.to_dict(), indent=2))
+        # A concurrent reload must see a complete snapshot even if a write fails.
+        path = self.folder(job.id) / "job.json"
+        temporary = path.with_name(f".job-{uuid.uuid4().hex}.tmp")
+        with self._lock:
+            try:
+                temporary.write_text(json.dumps(job.to_dict(), indent=2))
+                with self._metadata_lock:
+                    temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:

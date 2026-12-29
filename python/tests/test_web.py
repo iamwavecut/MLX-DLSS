@@ -70,6 +70,28 @@ class EffectTests(unittest.TestCase):
 
 
 class JobQueueTests(unittest.TestCase):
+    def test_interrupted_save_preserves_the_last_complete_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = JobStore(pathlib.Path(directory))
+            job = store.create("clip.mp4", [{"kind": "nr"}], data=b"input", output_options={"frame_limit": 3})
+            folder = store.folder(job.id)
+            before = set(folder.iterdir())
+            write = pathlib.Path.write_text
+
+            def interrupted(path, text):
+                write(path, text[:5])
+                raise OSError("interrupted write")
+
+            job.output_options["frame_limit"] = 7
+            with patch.object(pathlib.Path, "write_text", interrupted), self.assertRaises(OSError):
+                store.save(job)
+            self.assertEqual(set(folder.iterdir()), before)
+            loaded = JobStore(store.root).get(job.id)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.output_options["frame_limit"], 3)
+            store.save(job)
+            self.assertEqual(JobStore(store.root).get(job.id).output_options["frame_limit"], 7)
+
     def test_clear_finished_hides_history_without_deleting_results(self):
         with tempfile.TemporaryDirectory() as directory:
             store = JobStore(pathlib.Path(directory))
