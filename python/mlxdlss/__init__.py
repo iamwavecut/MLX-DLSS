@@ -9,7 +9,7 @@ from .framegen import FrameGenerator
 from .frames import iter_frames
 from .framegen_video import FrameGenOptions
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = [
     "FrameGenerator", "iter_frames", "FrameGenOptions",
     "PROFILES", "AutomaticMask", "NetworkGeometry", "deterministic_noise", "make_features",

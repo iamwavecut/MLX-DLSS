@@ -71,6 +71,7 @@ public final class DLSSSuperResolver {
 
   private let optimized: Bool
   private let weights: [String: MLXArray]
+  private let attention: [SRPackedAttention]?
   private let postprocess: MLXFast.MLXFastKernel
   private var history: (color: MLXArray, luma: MLXArray, hidden: MLXArray)?
   private let historyType: DType
@@ -114,6 +115,17 @@ public final class DLSSSuperResolver {
       prepared[name] = half
     }
     weights = prepared
+    if optimized, SRProjection.enabled, SRWindowOperations.enabled, SRPackedAttention.enabled,
+      Device.defaultDevice().deviceType == .gpu
+    {
+      let layers = Self.heads.enumerated().map { index, count in
+        SRPackedAttention(weights: prepared, stage: index + 1, heads: count)
+      }
+      eval(layers.flatMap(\.tensors))
+      attention = layers
+    } else {
+      attention = nil
+    }
     let specialize = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_BINDINGS"] != "0"
     let body = specialize ? Self.specializeBindings(sections[1]) : sections[1]
     let compact = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_HALF_HISTORY"] != "0"
@@ -443,15 +455,19 @@ public final class DLSSSuperResolver {
       let norm = normalized(x, w("norm"))
       let earlyResidual = (s.stage == 1 || s.stage == 11)
       var y = earlyResidual ? Self.half(x + w("attentionBias")) : w("attentionBias")
-      for head in 0..<s.heads {
-        let v = mm(norm, w("v\(head)"))
-        var p = w("position\(head)")
-        if ![1, 2, 11].contains(s.stage) {
-          let q = mm(norm, w("q\(head)"))
-          let k = mm(norm, w("k\(head)"))
-          p = probabilities(mm(q, k.transposed(0, 2, 1), p))
+      if let attention, Device.defaultDevice().deviceType == .gpu {
+        y = attention[s.stage - 1](norm, bias: y)
+      } else {
+        for head in 0..<s.heads {
+          let v = mm(norm, w("v\(head)"))
+          var p = w("position\(head)")
+          if !SRPackedAttention.hasFixedWeights(stage: s.stage) {
+            let q = mm(norm, w("q\(head)"))
+            let k = mm(norm, w("k\(head)"))
+            p = probabilities(mm(q, k.transposed(0, 2, 1), p))
+          }
+          y = mm(mm(p, v), w("projection\(head)"), y)
         }
-        y = mm(mm(p, v), w("projection\(head)"), y)
       }
       if !earlyResidual { y = Self.half(y + x) }
       let ff = activation(mm(Self.half(y * w("ffScale")), w("ffUp"), w("ffBias")))

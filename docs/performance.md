@@ -266,3 +266,29 @@ On the synthetic clip, mean error in newly exposed regions was 10.24
 with automatic motion, 10.22 with FG and 10.23 with zero motion. Both
 motion estimators detected three cuts in a separate clip. These small
 samples do not establish which estimator works best on other content.
+
+## Packed SR attention
+
+The Metal path batches attention heads within each window. It reads queries
+and keys from the packed projection, including the transposed key access.
+Each head contributes 32 channels to the output projection in the original
+order. The accumulator still rounds to half after every eight products.
+The number of windows is a runtime parameter. No per-resolution tuning is
+needed. Set `MLXDLSS_SR_PACKED=0` to run the separate heads.
+
+On one M2 Max, three paired ProRes exports per case in the same release
+build gave the following median milliseconds per input frame, including
+setup. All decoded frames and presentation timestamps matched.
+
+| Input | Frames | Motion | Separate | Packed |
+| --- | ---: | --- | ---: | ---: |
+| 854×478 | 20 | Zero | 42.69 | 40.25 |
+| 854×478 | 20 | Automatic | 54.94 | 52.37 |
+| 1280×720 | 16 | Zero | 63.47 | 61.72 |
+| 1920×1080 | 12 | Automatic | 128.49 | 127.14 |
+
+The 1080p difference is within run-to-run variation. In one Metal System
+Trace per build on a 12-frame 1080p zero-motion export, command buffer
+submissions fell from 1,203 to 1,064 and peak Metal allocations from
+3,103 to 3,071 MB. In isolated network tests, batched intermediates
+sometimes increased peak MLX memory, especially on smaller frames.
