@@ -7,7 +7,7 @@ import MLX
 enum SRProjection {
   static let enabled = ProcessInfo.processInfo.environment["MLXDLSS_SR_PROJECTION"] != "0"
 
-  static func apply(_ x: MLXArray, _ w: MLXArray, _ bias: MLXArray?) -> MLXArray {
+  static func apply(_ x: MLXArray, _ w: MLXArray, _ bias: MLXArray?, activate: Bool = false) -> MLXArray {
     let n = max(x.ndim == 3 ? x.dim(0) : 1, w.ndim == 3 ? w.dim(0) : 1)
     let m = x.dim(-2)
     let k = x.dim(-1)
@@ -21,7 +21,7 @@ enum SRProjection {
       ].map(UInt32.init))
     return kernel(
       [contiguous(x), right, bias.map { contiguous($0) } ?? right, params],
-      grid: (c / 16 * 32, m / 16, n), threadGroup: (32, 1, 1),
+      template: [("activate", activate)], grid: (c / 16 * 32, m / 16, n), threadGroup: (32, 1, 1),
       outputShapes: [[n, m, c]], outputDTypes: [.float16])[0]
   }
 
@@ -66,10 +66,23 @@ enum SRProjection {
           }
         }
       }
+      // Preserve the half output of the last accumulation before the nonlinearity.
+      if (activate) {
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0; i < 2; ++i) {
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 2; ++j) {
+            _Pragma("clang loop unroll(full)")
+            for (uint e = 0; e < 2; ++e) {
+              result[i][j].thread_elements()[e] = sr_activate(result[i][j].thread_elements()[e]);
+            }
+          }
+        }
+      }
       device half* out = output + (batch * rows + y) * cols + x;
       simdgroup_store(result[0][0], out, cols);
       simdgroup_store(result[0][1], out + 8, cols);
       simdgroup_store(result[1][0], out + 8 * cols, cols);
       simdgroup_store(result[1][1], out + 8 * cols + 8, cols);
-      """#, header: "#include <metal_simdgroup_matrix>\n")
+      """#, header: "#include <metal_simdgroup_matrix>\n" + SRWindowOperations.activationHeader)
 }

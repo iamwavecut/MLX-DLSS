@@ -11,6 +11,7 @@ public actor NativeOpticalFlow {
   public nonisolated let backend: String
   private let mode: MediaMotion
   private let imageIO: NativeImageIO
+  private static let skipIdentityResize = ProcessInfo.processInfo.environment["MLXDLSS_FLOW_IDENTITY"] != "0"
   private let halfWriter: MLXPixelBufferWriter
   private let width: Int
   private let height: Int
@@ -64,7 +65,8 @@ public actor NativeOpticalFlow {
     inFlight = true
     defer { inFlight = false }
     let fullSize = try await halfWriter.write(frame)
-    let pixels = mode == .videoToolbox
+    let identity = Self.skipIdentityResize && fullSize.width == workingWidth && fullSize.height == workingHeight
+    let pixels = mode == .videoToolbox && !identity
       ? try await imageIO.resize(fullSize, width: workingWidth, height: workingHeight) : fullSize
     let old = previous
     previous = (frame, pixels, index)
@@ -100,6 +102,7 @@ public actor NativeOpticalFlow {
 @available(macOS 15.4, *)
 private final class VideoToolboxFlowSession {
   private let processor = VTFrameProcessor()
+  private let vectors: NativePixelBuffers.Pool?
   private let width: Int
   private let height: Int
 
@@ -111,6 +114,9 @@ private final class VideoToolboxFlowSession {
       flowWidth * 4 == width, flowHeight * 4 == height else {
       throw MLXMediaError("VideoToolbox returned an unexpected optical flow grid")
     }
+    vectors = NativePixelBuffers.reuseFlow
+      ? NativePixelBuffers.Pool(width: flowWidth, height: flowHeight, format: kCVPixelFormatType_TwoComponent16Half)
+      : nil
     self.width = flowWidth
     self.height = flowHeight
     try processor.startSession(configuration: configuration)
@@ -120,8 +126,8 @@ private final class VideoToolboxFlowSession {
 
   func process(previous: MLXPixelBuffer, current: MLXPixelBuffer, index: Int,
                randomAccess: Bool, isolation: isolated (any Actor)? = #isolation) async throws -> (MLXPixelBuffer, MLXPixelBuffer) {
-    let forward = try NativePixelBuffers.make(width: width, height: height, format: kCVPixelFormatType_TwoComponent16Half)
-    let backward = try NativePixelBuffers.make(width: width, height: height, format: kCVPixelFormatType_TwoComponent16Half)
+    let forward = try NativePixelBuffers.make(width: width, height: height, format: kCVPixelFormatType_TwoComponent16Half, pool: vectors)
+    let backward = try NativePixelBuffers.make(width: width, height: height, format: kCVPixelFormatType_TwoComponent16Half, pool: vectors)
     guard let source = VTFrameProcessorFrame(buffer: previous.buffer, presentationTimeStamp: CMTime(value: Int64(index - 1), timescale: 60)),
       let next = VTFrameProcessorFrame(buffer: current.buffer, presentationTimeStamp: CMTime(value: Int64(index), timescale: 60)),
       let flow = VTFrameProcessorOpticalFlow(forwardFlow: forward.buffer, backwardFlow: backward.buffer),

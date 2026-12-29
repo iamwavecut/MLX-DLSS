@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 public actor NativeImageIO {
   private let context: CIContext
   private let colourSpace: CGColorSpace
+  private var resizePool: NativePixelBuffers.Pool?
   private var previewWriter: (width: Int, height: Int, writer: MLXPixelBufferWriter)?
 
   public init() throws {
@@ -36,16 +37,20 @@ public actor NativeImageIO {
   func resize(_ buffer: MLXPixelBuffer, width: Int, height: Int) throws -> MLXPixelBuffer {
     let scale = CGAffineTransform(scaleX: Double(width) / Double(buffer.width),
       y: Double(height) / Double(buffer.height))
-    return try convert(CIImage(cvPixelBuffer: buffer.buffer, options: [.colorSpace: colourSpace]).transformed(by: scale))
+    return try convert(CIImage(cvPixelBuffer: buffer.buffer, options: [.colorSpace: colourSpace]).transformed(by: scale), reuse: NativePixelBuffers.reuseFlow)
   }
 
-  private func convert(_ image: CIImage) throws -> MLXPixelBuffer {
+  private func convert(_ image: CIImage, reuse: Bool = false) throws -> MLXPixelBuffer {
     let extent = image.extent.integral
     guard !extent.isInfinite, !extent.isEmpty, extent.width <= 16384, extent.height <= 16384 else {
       throw MLXMediaError("Unsupported image extent")
     }
-    let buffer = try NativePixelBuffers.make(width: Int(extent.width), height: Int(extent.height),
-      format: kCVPixelFormatType_64RGBAHalf)
+    let width = Int(extent.width), height = Int(extent.height)
+    if reuse && (resizePool?.width != width || resizePool?.height != height) {
+      resizePool = NativePixelBuffers.Pool(width: width, height: height, format: kCVPixelFormatType_64RGBAHalf)
+    }
+    let buffer = try NativePixelBuffers.make(width: width, height: height,
+      format: kCVPixelFormatType_64RGBAHalf, pool: reuse ? resizePool : nil)
     let normalized = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
     context.render(normalized, to: buffer.buffer, bounds: CGRect(x: 0, y: 0,
       width: extent.width, height: extent.height), colorSpace: colourSpace)
@@ -100,11 +105,42 @@ public actor NativeImageIO {
 }
 
 enum NativePixelBuffers {
-  static func make(width: Int, height: Int, format: OSType) throws -> MLXPixelBuffer {
+  static let reuseFlow = ProcessInfo.processInfo.environment["MLXDLSS_FLOW_POOL"] != "0"
+
+  // Core Video returns a surface only after all consumers, including MLX,
+  // have released the previous frame. Never recycle by frame index.
+  struct Pool {
+    let width: Int
+    let height: Int
+    let format: OSType
+    let storage: CVPixelBufferPool
+
+    init?(width: Int, height: Int, format: OSType) {
+      var pool: CVPixelBufferPool?
+      let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, [
+        kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+        kCVPixelBufferPixelFormatTypeKey: format,
+        kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true,
+      ] as CFDictionary, &pool)
+      guard status == kCVReturnSuccess, let pool else { return nil }
+      self.width = width
+      self.height = height
+      self.format = format
+      storage = pool
+    }
+  }
+
+  static func make(width: Int, height: Int, format: OSType, pool: Pool? = nil) throws -> MLXPixelBuffer {
     guard width > 0, height > 0, width <= 16384, height <= 16384 else {
       throw MLXMediaError("Invalid native pixel buffer extent")
     }
     var buffer: CVPixelBuffer?
+    if let pool, pool.width == width, pool.height == height, pool.format == format,
+      CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool.storage, &buffer) == kCVReturnSuccess,
+      let buffer
+    {
+      return MLXPixelBuffer(buffer)
+    }
     let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, [
       kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true,
     ] as CFDictionary, &buffer)

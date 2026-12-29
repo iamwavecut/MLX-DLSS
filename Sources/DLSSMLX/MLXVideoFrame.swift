@@ -25,24 +25,37 @@ public struct MLXPixelBuffer: @unchecked Sendable {
 /// submitted and every consumer evaluates before touching the bytes. Only the
 /// rendering actors build new graphs from this storage.
 public final class MLXVideoFrame: @unchecked Sendable {
-  let array: MLXArray
+  // SR already produces float4. Keep that allocation until the encoder has
+  // packed it. Other consumers retain the contiguous three-channel contract.
+  fileprivate let pixels: MLXArray
+  var array: MLXArray {
+    pixels.dim(3) == 3 ? pixels : contiguous(pixels[0..., 0..., 0..., 0..<3])
+  }
   public let width: Int
   public let height: Int
 
   init(_ array: MLXArray) {
     precondition(array.ndim == 4 && array.dim(0) == 1 && array.dim(3) == 3)
-    self.array = contiguous(array.asType(.float32))
-    eval(self.array)
+    pixels = contiguous(array.asType(.float32))
+    eval(pixels)
     width = array.dim(2)
     height = array.dim(1)
+  }
+
+  init(encodingRGBA rgba: MLXArray) {
+    precondition(rgba.ndim == 4 && rgba.dim(0) == 1 && rgba.dim(3) == 4 && rgba.dtype == .float32)
+    pixels = contiguous(rgba)
+    eval(pixels)
+    width = rgba.dim(2)
+    height = rgba.dim(1)
   }
 
   /// A frame whose graph is submitted without waiting for it, so its GPU work can
   /// overlap the encoding of the previous frame.
   init(scheduling array: MLXArray) {
     precondition(array.ndim == 4 && array.dim(0) == 1 && array.dim(3) == 3)
-    self.array = contiguous(array.asType(.float32))
-    asyncEval(self.array)
+    pixels = contiguous(array.asType(.float32))
+    asyncEval(pixels)
     width = array.dim(2)
     height = array.dim(1)
   }
@@ -72,8 +85,9 @@ public final class MLXVideoFrame: @unchecked Sendable {
   }
 
   public func copyRGBData() -> Data {
-    eval(array)
-    return array.asData(access: .copy).data
+    let rgb = array
+    eval(rgb)
+    return rgb.asData(access: .copy).data
   }
 
   static func storage(_ buffer: CVPixelBuffer, dtype: DType) throws -> MLXArray {
@@ -127,12 +141,12 @@ public actor MLXPixelBufferWriter {
       using namespace metal;
       kernel void pack(device const float *rgb [[buffer(0)]],
                        device \(halfOutput ? "half" : "uchar") *pixels [[buffer(1)]],
-                       constant uint3 &dimensions [[buffer(2)]],
+                       constant uint4 &dimensions [[buffer(2)]],
                        uint i [[thread_position_in_grid]]) {
         if (i >= dimensions.x * dimensions.y) return;
         uint base = (i / dimensions.x) * dimensions.z + (i % dimensions.x) * 4;
         for (uint c = 0; c < 3; ++c) {
-          float value = clamp(rgb[i * 3 + c], 0.0f, 1.0f);
+          float value = clamp(rgb[i * dimensions.w + c], 0.0f, 1.0f);
           pixels[base + \(halfOutput ? "c" : "2 - c")] = \(halfOutput ? "half(value)" : "uchar(value * 255.0f + 0.5f)");
         }
         pixels[base + 3] = \(halfOutput ? "half(1.0f)" : "uchar(255)");
@@ -159,16 +173,17 @@ public actor MLXPixelBufferWriter {
     guard status == kCVReturnSuccess, let pixelBuffer,
       let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue(),
       let destination = device.makeBuffer(bytesNoCopy: IOSurfaceGetBaseAddress(surface), length: IOSurfaceGetAllocSize(surface), options: .storageModeShared),
-      let source = frame.array.asMTLBuffer(device: device, noCopy: true),
+      let source = frame.pixels.asMTLBuffer(device: device, noCopy: true),
       let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
     else { throw MLXMediaError("Cannot bind native output buffers") }
     command.label = "DLSS native video output"
     let half = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_64RGBAHalf
-    var dimensions = SIMD3<UInt32>(UInt32(width), UInt32(height), UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer) / (half ? 2 : 1)))
+    var dimensions = SIMD4<UInt32>(UInt32(width), UInt32(height),
+      UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer) / (half ? 2 : 1)), UInt32(frame.pixels.dim(3)))
     encoder.setComputePipelineState(pipeline)
     encoder.setBuffer(source, offset: 0, index: 0)
     encoder.setBuffer(destination, offset: 0, index: 1)
-    encoder.setBytes(&dimensions, length: MemoryLayout<SIMD3<UInt32>>.stride, index: 2)
+    encoder.setBytes(&dimensions, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
     encoder.dispatchThreads(MTLSize(width: width * height, height: 1, depth: 1),
       threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     encoder.endEncoding()

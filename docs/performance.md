@@ -292,3 +292,66 @@ Trace per build on a 12-frame 1080p zero-motion export, command buffer
 submissions fell from 1,203 to 1,064 and peak Metal allocations from
 3,103 to 3,071 MB. In isolated network tests, batched intermediates
 sometimes increased peak MLX memory, especially on smaller frames.
+
+## SR inference and video export in 0.3.2
+
+The feed-forward projection applies the activation to its rounded half
+result before writing to memory. Between attention blocks, the next window
+reads the previous tiles directly. Reflection still uses the cropped image
+boundaries, including on skip connections. Both paths use the dimensions
+of the current frame.
+
+Video input supplies constant depth. The preparation kernel can read the
+center motion vector directly. For the verified reconstruction shader,
+each thread can keep its last point sample of the current frame. The sample
+expires when the thread finishes. The encoder reads the four-channel SR
+output directly and writes opaque pixels into its IOSurface. Public RGB
+output and intermediate frames used by frame generation keep three channels.
+
+VideoToolbox can reuse Core Video buffers for its input resize and vector
+fields. A live buffer stays leased until the last consumer releases it.
+Inputs already at the working size skip the resize. In a separate test,
+the skipped pass took 0.58 ms at 640×480 and 0.70 ms at 960×540. Acquiring
+two vector buffers took about 0.02 ms from the pool and 0.11–0.12 ms
+with fresh allocations. These are isolated costs on one M2 Max. The
+time for the full optical flow estimator varied more than those savings.
+
+To compare paths in a fresh process, set one of these variables to `0`.
+
+| Variable | Work controlled |
+| --- | --- |
+| `MLXDLSS_SR_FFN` | Apply the activation inside the projection |
+| `MLXDLSS_SR_TILES` | Transfer data directly between windows |
+| `MLXDLSS_SR_SAMPLES` | Specialize constant depth and reuse point samples |
+| `MLXDLSS_SR_RGBA` | Pack the SR output without a separate RGB array |
+| `MLXDLSS_FLOW_IDENTITY` | Skip a same-size VideoToolbox resize |
+| `MLXDLSS_FLOW_POOL` | Pool VideoToolbox resize and flow buffers |
+| `MLXDLSS_QUEUE_CACHE` | Keep one model set within an app export queue |
+
+On the same M2 Max, the table below shows median milliseconds for one
+evaluated SR call with RGB output and zero motion. Each column uses four
+warmed passes of ten measured frames per size. The middle columns enable
+one change at a time. Decoding, motion estimation and encoding are outside
+this measurement.
+
+| Input | 0.3.1 | FFN | Sampling and depth | Windows | Combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 533×257 | 8.68 | 8.43 | 8.93 | 8.45 | 8.31 |
+| 854×478 | 14.32 | 13.83 | 14.22 | 13.81 | 13.53 |
+| 1126×638 | 22.14 | 20.93 | 21.87 | 21.71 | 20.73 |
+| 721×1279 | 28.74 | 27.71 | 28.76 | 28.29 | 26.78 |
+| 1280×720 | 28.69 | 27.50 | 28.54 | 28.02 | 26.61 |
+| 1920×1080 | 58.99 | 56.16 | 58.69 | 57.52 | 54.24 |
+
+An extra pass with motion between −9 and 9 input pixels compared float
+RGB and the color, luma and hidden history tensors bit for bit with 0.3.1.
+All 432 comparisons matched across nine sizes, four settings and twelve
+frames, including all eight phases and a reset. This checks for added
+temporal changes on the tested sequences.
+
+For queues of six short ProRes exports, median elapsed time over three
+trials went from 4.04 to 2.38 seconds with SR, 5.27 to 3.85 seconds with
+2× frame generation and SR, and 1.03 to 0.98 seconds with 4× frame
+generation. VSR alone went from 0.95 to 0.97 seconds. Each job read
+six frames, with two changes of input size per queue. The savings come
+mainly from setup and diminish as clip length increases.

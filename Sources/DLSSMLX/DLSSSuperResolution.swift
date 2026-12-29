@@ -69,11 +69,16 @@ public final class DLSSSuperResolver {
     lastTime = .now
   }
 
+  private static let fusedFF = ProcessInfo.processInfo.environment["MLXDLSS_SR_FFN"] != "0"
+  private static let directTiles = ProcessInfo.processInfo.environment["MLXDLSS_SR_TILES"] != "0"
+  private static let sampleReuse = ProcessInfo.processInfo.environment["MLXDLSS_SR_SAMPLES"] != "0"
+
   private let optimized: Bool
   private let weights: [String: MLXArray]
   private let attention: [SRPackedAttention]?
   private let postprocess: MLXFast.MLXFastKernel
   private var history: (color: MLXArray, luma: MLXArray, hidden: MLXArray)?
+  private let flatDepth: Bool
   private let historyType: DType
   private var dimensions: [Int] = []
   private var frameIndex = 0
@@ -127,19 +132,50 @@ public final class DLSSSuperResolver {
       attention = nil
     }
     let specialize = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_BINDINGS"] != "0"
-    let body = specialize ? Self.specializeBindings(sections[1]) : sections[1]
+    var body = specialize ? Self.specializeBindings(sections[1]) : sections[1]
     let compact = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_HALF_HISTORY"] != "0"
     historyType = compact ? .float16 : .float32
+    var header = compact ? Self.halfHistoryHeader(sections[0]) : sections[0]
+    let reuse = specialize && Self.sampleReuse
+    flatDepth = reuse
+    if reuse {
+      header += "\n" + Self.samplingHeader
+      body = "int lastPixel = -1; float4 lastRGBA = 0;\n" + body.replacingOccurrences(
+        of: "textureRead(", with: "srSample(lastPixel, lastRGBA, ")
+    }
     let name = specialize ? "mlxdlss_sr_reconstruct_bound_v1" : "mlxdlss_sr_reconstruct_v1"
     postprocess = MLXFast.metalKernel(
-      name: compact ? name + "_half" : name,
+      name: name + (compact ? "_half" : "") + (reuse ? "_reuse" : ""),
       inputNames: [
         "net", "params", "filter", "color", "previousColor", "previousLuma", "motion", "depth",
         "dims",
       ],
       outputNames: ["rgb", "history", "luma", "hidden"], source: body,
-      header: compact ? Self.halfHistoryHeader(sections[0]) : sections[0])
+      header: header)
   }
+
+  // The supported package binds unchanging depth and point-samples the
+  // current color. Keep one clamped sample per thread, never across frames.
+  private static let samplingHeader = #"""
+    template <typename T>
+    inline float4 srSample(thread int& lastPixel, thread float4& lastRGBA,
+                          ulong handle, float2 uv, bool integer, bool gather,
+                          const device float* color, const device T* previousColor,
+                          const device T* previousLuma, const device float* motion,
+                          const device float* depth, const device uint* dims) {
+      if (handle == 5) return float4(0.5f);
+      if (handle == 1 && integer && !gather) {
+        const int2 p = clamp(int2(floor(uv)), int2(0), int2(dims[0], dims[1]) - 1);
+        const int index = p.y * int(dims[0]) + p.x;
+        if (index != lastPixel) {
+          lastPixel = index;
+          lastRGBA = ((const device float4*)color)[index];
+        }
+        return lastRGBA;
+      }
+      return textureRead(handle, uv, integer, gather, color, previousColor, previousLuma, motion, depth, dims);
+    }
+    """#
 
   /// The verified shader already writes half history. Load it directly and
   /// promote samples to float before any interpolation or filter arithmetic.
@@ -161,6 +197,12 @@ public final class DLSSSuperResolver {
   /// RGB [1,H,W,3] in [0,1]; motion [1,H,W,2] in current-to-previous input pixels.
   /// Returns evaluated [1,2H,2W,3] RGB. Reset at scene cuts, seeks and discontinuities.
   public func upscale(_ rgb: MLXArray, motion: MLXArray? = nil, reset: Bool = false) throws
+    -> MLXArray
+  {
+    try render(rgb, motion: motion, reset: reset, keepAlpha: false)
+  }
+
+  fileprivate func render(_ rgb: MLXArray, motion: MLXArray?, reset: Bool, keepAlpha: Bool) throws
     -> MLXArray
   {
     if Self.profile { lastTime = .now }
@@ -203,7 +245,10 @@ public final class DLSSSuperResolver {
     let flow = concatenated(
       [motion?.asType(.float32) ?? zeros([1, h, w, 2]), zeros([1, h, w, 2])], axis: 3
     ).squeezed(axis: 0)
-    let depth = MLXArray.full([h, w, 4], values: MLXArray(Float(0.5)))
+    // The pinned reconstruction returns 0.5 for every depth read. When
+    // both kernels specialize it away, bind an existing full-size buffer
+    // to the unused slot instead of allocating 16 bytes per input pixel.
+    let depth = flatDepth ? color : MLXArray.full([h, w, 4], values: MLXArray(Float(0.5)))
     let shape = MLXArray([
       UInt32(w), UInt32(h), UInt32(ow), UInt32(oh), UInt32(nw), UInt32(nh), first ? 1 : 0,
       UInt32(hw), UInt32(hh),
@@ -211,7 +256,7 @@ public final class DLSSSuperResolver {
     let controls = MLXArray([Float(0), 0, 2, 2, 0, 0, 1])
     let prepared = Self.preprocess(
       [color, previous.0, previous.2, flow, depth, shape, controls],
-      grid: (nw * nh, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[nh, nw, 16]],
+      template: [("flatDepth", flatDepth)], grid: (nw * nh, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[nh, nw, 16]],
       outputDTypes: [.float16])[0]
     measure("prepare", prepared)
     let features = network(prepared, Self.specifications(width: nw, height: nh, frame: frameIndex))
@@ -227,7 +272,11 @@ public final class DLSSSuperResolver {
     measure("reconstruct", output[0])
     history = (output[1].asType(historyType), output[2].asType(historyType), output[3].asType(historyType))
     frameIndex = (frameIndex + 1) % 8
-    let result = contiguous(output[0][0..., 0..., 0..<3].expandedDimensions(axis: 0))
+    // A broadcast stride on a singleton batch makes MLX Swift copy the
+    // entire frame in asMTLBuffer(noCopy: true). Preserve dense strides.
+    let result = keepAlpha
+      ? output[0].reshaped(1, oh, ow, 4)
+      : contiguous(output[0][0..., 0..., 0..<3].expandedDimensions(axis: 0))
     eval(result, history!.color, history!.luma, history!.hidden)
     measure("finish", result)
     return result
@@ -434,22 +483,35 @@ public final class DLSSSuperResolver {
       (s.offsetX / scale)..<((s.offsetX + s.width) / scale), 0...]
   }
   private func network(_ initial: MLXArray, _ specs: [Spec]) -> MLXArray {
+    let direct = optimized && SRWindowOperations.enabled && Self.directTiles
+    let fuse = optimized && SRWindowOperations.enabled && SRProjection.enabled && Self.fusedFF
+      && Device.defaultDevice().deviceType == .gpu
     var input = initial
     var skips = [Int: MLXArray]()
     for s in specs {
       let c = s.channels
       let n = s.gridX * s.gridY
       func w(_ key: String) -> MLXArray { weights["\(s.stage).\(key)"]! }
+      func incoming(scale: Int) -> MLXArray {
+        if direct && s.stage > 1 {
+          return SRWindowOperations.rewindow(input, from: specs[s.stage - 2],
+            scale: s.stage <= 6 ? 2 : 1, to: s, targetScale: scale)
+        }
+        return windows(input, s, scale: scale)
+      }
       var x: MLXArray
       if s.stage >= 7 {
-        let low = windows(input, s, scale: 2)
+        let low = incoming(scale: 2)
         let up = mm(low, w("embedding"), w("embeddingBias")).reshaped(n, 4, 4, 2, 2, c).transposed(
           0, 1, 3, 2, 4, 5
         ).reshaped(n, 64, c)
         let skip = skips[12 - s.stage]!
-        x = Self.half(up + windows(skip, s))
+        let residual = direct
+          ? SRWindowOperations.rewindow(skip, from: s, scale: 1, to: s, targetScale: 1)
+          : windows(skip, s)
+        x = Self.half(up + residual)
       } else {
-        x = windows(input, s)
+        x = incoming(scale: 1)
         if s.stage == 1 { x = maximum(mm(x, w("embedding"), w("embeddingBias")), 0) }
       }
       let norm = normalized(x, w("norm"))
@@ -470,21 +532,24 @@ public final class DLSSSuperResolver {
         }
       }
       if !earlyResidual { y = Self.half(y + x) }
-      let ff = activation(mm(Self.half(y * w("ffScale")), w("ffUp"), w("ffBias")))
+      let scaled = Self.half(y * w("ffScale"))
+      let ff = fuse
+        ? SRProjection.apply(scaled, w("ffUp"), w("ffBias"), activate: true)
+        : activation(mm(scaled, w("ffUp"), w("ffBias")))
       y = mm(ff, w("ffDown"), Self.half(y + w("ffOutputBias")))
       if s.stage <= 5 {
-        skips[s.stage] = image(y, s)
+        skips[s.stage] = direct ? y : image(y, s)
         let folded = y.reshaped(n, 4, 2, 4, 2, c).transposed(0, 1, 3, 2, 4, 5).reshaped(
           n, 16, 4 * c)
         let merged = mm(folded, w("merge"), w("mergeBias"))
         let co = specs[s.stage].channels
         let compact = merged.reshaped(n, 16, s.heads, -1)[0..., 0..., 0..., 0..<(co / s.heads)]
           .reshaped(n, 16, co)
-        input = image(compact, s, scale: 2)
+        input = direct ? compact : image(compact, s, scale: 2)
       } else if s.stage == 11 {
         input = image(mm(y, w("output"), w("outputBias"))[0..., 0..., 0..<40], s)
       } else {
-        input = image(y, s)
+        input = direct ? y : image(y, s)
       }
       if Self.profile { measure("block-\(s.stage)", input) }
       else if !optimized || !SRProjection.enabled || !SRWindowOperations.enabled { eval(input) }
@@ -511,7 +576,10 @@ public final class DLSSSuperResolver {
           float3 old[4];float2 flow[4];bool valid=!reset;
           for(uint j=0;j<4;j++) {
               float2 pixel=start+float2(j%2,j/2);
-              flow[j]=(sr_flow(motion,depth,sr_nearest((pixel+.5f)*scale-.5f+jitter),lowSize)+motionBias)*motionScale;
+              int2 coord=sr_nearest((pixel+.5f)*scale-.5f+jitter);
+              // Equal depth at all five taps always selects the center.
+              float2 offset=flatDepth ? sr_point(motion,coord,lowSize).xy : sr_flow(motion,depth,coord,lowSize);
+              flow[j]=(offset+motionBias)*motionScale;
               float2 p=pixel+.5f+flow[j];valid=valid&&all(p>=0.f)&&all(p<=float2(outputSize));
               old[j]=sr_linear(history,p,historySize).xyz;
           }
@@ -585,6 +653,19 @@ public actor MLXNativeDLSSSuperResolver {
   private let model: DLSSSuperResolver
   public init(packageURL: URL) throws { model = try DLSSSuperResolver(packageURL: packageURL) }
   public func reset() { model.reset() }
+
+  private static let directOutput = ProcessInfo.processInfo.environment["MLXDLSS_SR_RGBA"] != "0"
+
+  package func upscaleForEncoding(_ frame: MLXVideoFrame, motion: MLXVideoMotion?, temporal: Bool)
+    throws -> MLXVideoFrame
+  {
+    guard Self.directOutput else { return try upscale(frame, motion: motion, temporal: temporal) }
+    let pixels = motion.map { $0.vectors * MLXArray([Float(frame.width), Float(frame.height)]) }
+    let rgba = try model.render(frame.array, motion: pixels, reset: !temporal || motion?.reset == true,
+      keepAlpha: true)
+    return MLXVideoFrame(encodingRGBA: rgba)
+  }
+
   public func upscale(_ frame: MLXVideoFrame, motion: MLXVideoMotion? = nil, temporal: Bool = true)
     throws -> MLXVideoFrame
   {

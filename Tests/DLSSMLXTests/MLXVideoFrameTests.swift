@@ -5,6 +5,23 @@ import XCTest
 @testable import DLSSMLX
 
 final class MLXVideoFrameTests: XCTestCase, @unchecked Sendable {
+  func testRGBAEncodingIgnoresAlphaAndMatchesRGBWithRowPadding() async throws {
+    let width = 37, height = 19
+    let values = (0..<width * height * 4).map { Float(($0 * 19) % 303) / 255 - 0.1 }
+    let rgba = MLXArray(values, [1, height, width, 4])
+    let rgb = MLXVideoFrame(rgba[0..., 0..., 0..., 0..<3])
+    let direct = MLXVideoFrame(encodingRGBA: rgba)
+    XCTAssertEqual(rgb.copyRGBData(), direct.copyRGBData())
+    for half in [false, true] {
+      let writer = try MLXPixelBufferWriter(width: width, height: height, halfOutput: half)
+      let a = try await writer.write(rgb)
+      let b = try await writer.write(direct)
+      let expected = try MLXVideoFrame(pixelBuffer: a)
+      let actual = try MLXVideoFrame(pixelBuffer: b)
+      XCTAssertEqual(expected.copyRGBData(), actual.copyRGBData())
+    }
+  }
+
   func testNativePixelBufferRoundTripPreservesRowsAndChannels() async throws {
     // An odd width forces IOSurface row padding, which must not become pixels.
     let width = 37, height = 19
