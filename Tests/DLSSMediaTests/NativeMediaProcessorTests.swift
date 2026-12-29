@@ -25,10 +25,13 @@ final class NativeMediaProcessorTests: XCTestCase, @unchecked Sendable {
     options.motion = .zero
     options.detailStrength = 1.7
     options.intensity = 0.45
-    for order in MediaEffectOrder.allCases {
+    var cases = MediaEffectOrder.allCases.map { ($0, false) }
+    if options.superResolutionWeights != nil { cases.append((.renderingThenGeneration, true)) }
+    for (order, originalsOnly) in cases {
       options.order = order
+      options.upscaleOriginalsOnly = originalsOnly
       options.slowMotion = order == .generationThenRendering
-      let output = directory.appendingPathComponent("\(order.rawValue).mp4")
+      let output = directory.appendingPathComponent("\(order.rawValue)-\(originalsOnly).mp4")
       let result = try await processor.processVideo(input: input, output: output, options: options)
       XCTAssertEqual(result.inputFrames, 4)
       XCTAssertEqual(try XCTUnwrap(result.millisecondsPerInputFrame), result.elapsedSeconds * 250, accuracy: 1e-8)

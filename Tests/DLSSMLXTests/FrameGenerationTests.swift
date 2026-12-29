@@ -334,7 +334,7 @@ final class FrameGenerationFusedInputTests: XCTestCase {
   }
 }
 
-final class FrameGenerationBatchTests: XCTestCase {
+final class FrameGenerationBatchTests: XCTestCase, @unchecked Sendable {
   private func synthetic(seed: UInt64 = 1, scale: Float = 0.05) -> [String: MLXArray] {
     var generator = SplitMix(seed: seed)
     var shapes: [(String, Int, Int)] = [("block0.stem0", 32, 16), ("block0.stem1", 32, 32), ("block0.stem2", 64, 32), ("block1.stem0", 16, 18), ("block1.stem1", 32, 16)]
@@ -358,6 +358,51 @@ final class FrameGenerationBatchTests: XCTestCase {
   }
 
   private func maxDiff(_ a: MLXArray, _ b: MLXArray) -> Float { abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self) }
+
+  func testUpscaledInterpolationUsesLowResolutionMotion() async throws {
+    let weights = synthetic(seed: 55, scale: 0.4)
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).safetensors")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try save(arrays: weights, url: url, stream: .cpu)
+    let native = try MLXNativeFrameGenerator(weightsURL: url)
+    let reference = try FrameGenerator(weights: weights)
+    let a = MLXVideoFrame(random([1, 66, 94, 3], seed: 33))
+    let b = MLXVideoFrame(random([1, 66, 94, 3], seed: 77))
+    let highA = MLXVideoFrame(random([1, 132, 188, 3], seed: 48))
+    let highB = MLXVideoFrame(random([1, 132, 188, 3], seed: 23))
+    for factor in 2...4 {
+      let frames = try await native.interpolate(a, b, upscaledPrevious: highA, upscaledCurrent: highB, factor: factor)
+      XCTAssertEqual(frames.count, factor - 1)
+      for (i, frame) in frames.enumerated() {
+        let full = reference.synthesize(a.array, b.array, phase: Float(i + 1) / Float(factor))
+        let expected = FrameGenerator.compose(highA.array, highB.array, coarse: full, scale: 4, sigmoidMask: true)
+        XCTAssertEqual(maxDiff(expected, frame.array), 0)
+      }
+    }
+    do {
+      _ = try await native.interpolate(a, b, upscaledPrevious: highA, upscaledCurrent: b, factor: 2)
+      XCTFail("Expected a size mismatch")
+    } catch { XCTAssertTrue(error is MLXMediaError) }
+  }
+
+  func testMotionOnlyMatchesFullExport() throws {
+    let model = try FrameGenerator(weights: synthetic(seed: 14, scale: 0.3))
+    for factor in 2...4 {
+      let n = factor - 1
+      let phases = (1..<factor).map { Float($0) / Float(factor) }
+      let a = random([n, 66, 94, 3], seed: 33)
+      let b = random(a.shape, seed: 77)
+      let full = model.synthesize(a, b, phases: MLXArray(phases))
+      let motion = model.motionPrediction(a, b, phases: MLXArray(phases))
+      XCTAssertEqual(full.dim(3), 8)
+      XCTAssertTrue(arrayEqual(full[0..., 0..., 0..., 0..<5], motion[0..., 0..., 0..., 0..<5]).item(Bool.self))
+      let expected = FrameGenerator.compose(a, b, coarse: full, sigmoidMask: true)
+      XCTAssertTrue(arrayEqual(try model.interpolate(a, b, phases: phases), expected).item(Bool.self))
+      let after = model.synthesize(a, b, phases: MLXArray(phases))
+      XCTAssertTrue(arrayEqual(full, after).item(Bool.self))
+      XCTAssertGreaterThan(abs(after[0..., 0..., 0..., 5..<8]).max().item(Float.self), 0)
+    }
+  }
 
   func testRGB8InterpolationMatchesFloatQuantization() throws {
     for precision in [FrameGenerator.Precision.float16, .float32] {

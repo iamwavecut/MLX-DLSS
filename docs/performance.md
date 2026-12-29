@@ -134,3 +134,73 @@ helped narrow the choices of tile size and register use.
 The [MiniMax H3 experiments](https://www.reddit.com/r/StableDiffusion/comments/1yfv254/custom_metal_kernels_make_the_minimax_h3_dit_1721/)
 suggested pairing interleaved timing with output checks. All measurements
 above come from MLX-DLSS.
+
+## Upscaling originals only
+
+With FG and a 2× upscaler, `--upscale-originals-only on` runs the upscaler
+once per source frame. Motion is predicted at the input size. A prediction
+cell covers four output pixels along each axis. The generator samples both
+2× originals with those offsets and blends them using the predicted mask.
+The default still upscales every output frame.
+
+On an M2 Max, these are median milliseconds per **input** frame across four
+paired runs in alternating order. Each job exported ten 1280×720 frames to
+2560×1440 ProRes, including setup, decode and encode. The last columns show
+mean absolute differences in decoded RGB8 levels against the default on
+the last pair. They measure agreement with that pipeline. There is no
+ground-truth high-resolution video in this test.
+
+| Upscaler | FG | Default ms | Originals only ms | Original MAE | Inserted MAE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| VSR | 2× | 78.04 | 64.76 | 0 | 0.68 |
+| VSR | 3× | 158.29 | 85.68 | 0 | 0.65 |
+| VSR | 4× | 127.06 | 98.20 | 0 | 0.66 |
+| SR, zero motion | 2× | 134.75 | 102.13 | 0.81 | 1.31 |
+| SR, zero motion | 3× | 173.82 | 110.23 | 0.92 | 1.35 |
+| SR, zero motion | 4× | 242.96 | 127.77 | 0.98 | 1.40 |
+| SR, VideoToolbox | 4× | 310.26 | 167.40 | 1.63 | 1.85 |
+
+Compare within a row. Short jobs are sensitive to background load, especially
+the 3× VSR runs. Frame counts and presentation times matched in all seven
+pairs of settings. SR sees a different history, so even originals can change.
+Differences concentrate on moving edges and disocclusions. In the automatic
+4× run, the average of the inserted frames' 99th-percentile absolute errors
+was 9.5 RGB8 levels on a four-pixel sampling grid.
+
+To reproduce the automatic-motion comparison with locally prepared weights,
+use the top-left view of the repository's validation video.
+
+```sh
+ffmpeg -i docs/assets/frame-generation-validate.mp4 \
+  -vf 'crop=480:270:0:0,scale=1280:720:flags=lanczos' -frames:v 36 \
+  -c:v prores_ks -profile:v 1 -pix_fmt yuv422p10le sample.mov
+for mode in off on; do
+  .build/release/mlxdlss process-video sample.mov --output "fg-$mode.mov" \
+    --framegen-weights weights/framegen.safetensors --factor 4 \
+    --sr-model weights/dlss-sr.srmodel --motion automatic --audio off \
+    --codec prores --frames 10 --upscale-originals-only "$mode"
+done
+```
+
+Use unique output paths on repeats. For per-frame comparisons pass
+`-fps_mode passthrough` to FFmpeg and verify timestamps before pairing frames.
+Replace the SR package with `--vsr-weights weights/vsr.safetensors` for VSR.
+
+### Default paths compared with v0.1.0
+
+- FG skips the last RGB residual branch only during interpolation. The
+  `synthesize` API still returns all eight channels. Four interleaved runs
+  of 24 warm iterations at 1080p took 13.64 → 12.41 ms at 2×, 25.99 → 24.17 ms
+  at 3× and 34.49 → 31.79 ms at 4×. All six output PNGs matched byte for byte.
+  Set `MLXDLSS_FG_MOTION_ONLY=0` to use the full prediction.
+  Faster synthesis did not consistently speed up ProRes export. Over six
+  paired 30-frame runs, 2× export regressed from 36.23 to 51.90 ms per input
+  frame while 4× improved from 71.05 to 61.67 ms. Most of the 2× difference
+  was in the writer. Compare the JSON stage timings on your hardware.
+- SR specializes fixed resource bindings after checking the local shader
+  digest. On two 720p clips the synchronized reconstruction stage took
+  14.70 → 10.96 ms across two passes, excluding two frames per clip for
+  warmup. Raw RGB float bits matched on all 24 frames. For 12-frame
+  1080p-to-4K video exports, zero motion took 156.33 → 135.27 ms per input
+  frame. Automatic motion was roughly flat at 184.12 → 185.87 ms.
+  Set `MLXDLSS_SR_BINDINGS=0` to use the original bindings.

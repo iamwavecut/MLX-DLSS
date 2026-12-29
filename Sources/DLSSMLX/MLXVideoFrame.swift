@@ -192,6 +192,28 @@ public actor MLXNativeFrameGenerator {
     generator = try FrameGenerator(weightsURL: weightsURL, precision: precision)
   }
 
+  /// Use input-resolution motion and masks to warp a pair of 2x originals.
+  /// Only the originals advance the upscaler's temporal history.
+  public func interpolate(_ previous: MLXVideoFrame, _ current: MLXVideoFrame,
+    upscaledPrevious: MLXVideoFrame, upscaledCurrent: MLXVideoFrame, factor: Int
+  ) throws -> [MLXVideoFrame] {
+    guard (2...16).contains(factor), previous.width == current.width, previous.height == current.height,
+      upscaledPrevious.width == 2 * previous.width, upscaledPrevious.height == 2 * previous.height,
+      upscaledCurrent.width == upscaledPrevious.width, upscaledCurrent.height == upscaledPrevious.height else {
+      throw MLXMediaError("Expected matching frame pairs, 2x originals and a generation factor within 2...16")
+    }
+    let shape = [factor - 1, previous.height, previous.width, 3]
+    let phases = MLXArray((1..<factor).map { Float($0) / Float(factor) })
+    let prediction = generator.motionPrediction(broadcast(previous.array, to: shape),
+      broadcast(current.array, to: shape), phases: phases)
+    // The prediction grid has half the input dimensions. Warping one phase
+    // at a time avoids materializing two batches of high-resolution sources.
+    return (0..<(factor - 1)).map { i in
+      MLXVideoFrame(FrameGenerator.compose(upscaledPrevious.array, upscaledCurrent.array,
+        coarse: prediction[i..<(i + 1)], scale: 4, sigmoidMask: true))
+    }
+  }
+
   public func interpolate(_ previous: MLXVideoFrame, _ current: MLXVideoFrame, factor: Int) throws -> [MLXVideoFrame] {
     guard factor >= 2, factor <= 16 else { throw MLXMediaError("Frame generation factor must be within 2...16") }
     let generated = try generator.interpolationGraph(previous.array, current.array,

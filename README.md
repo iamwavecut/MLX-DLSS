@@ -124,6 +124,11 @@ Combine `--model` and `--framegen-weights`; `--order nr-fg|fg-nr` selects their
 order. Video defaults to temporal rendering, automatic optical flow, H.264 and
 audio. Existing output files are preserved. [More options and APIs](docs/embedding.md#native-media-and-live-preview).
 
+For faster FG with 2× SR or VSR, try `--upscale-originals-only on` with
+`process-video` in the default `nr-fg` order. It estimates motion before
+upscaling and warps the upscaled originals. Check fast edges and fine text.
+Temporal SR also sees a different frame history. [Measurements](docs/performance.md#upscaling-originals-only).
+
 | Rendering control | Default | Effect |
 | --- | --- | --- |
 | `--profile` | `natural` for images, `standard` for video | `standard`, `natural`, `cinematic`, `neutral` |

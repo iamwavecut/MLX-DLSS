@@ -18,7 +18,7 @@ enum FrameGenerationFusedConv {
     outputNames: ["out"],
     source: #"""
       // params = [height, width, outHeight, outWidth, batch]; channels and epilogue are specialized.
-      //   flags bit 0: activation (leaky 0.01, clamp ±6), bit 1: add residual, bit 2: 2x2 mean pool.
+      //   flags bit 0: activation (leaky 0.01, clamp ±6), bit 1: add residual, bit 2: 2x2 mean pool, bit 3: flow and mask only.
       // One thread per (sample, output pixel, group of 8 output channels).
       // weight layout: [tap 9][cin/4][cout] half4  (4 input channels per half4).
       const uint index = thread_position_in_grid.x;
@@ -41,6 +41,8 @@ enum FrameGenerationFusedConv {
       const int ox = local % outWidth;
       const bool pool = (flags & 4u) != 0u;
       const int span = pool ? 2 : 1;
+      // The motion projection writes eight lanes but only computes five.
+      const int active = (flags & 8u) ? 5 : 8;
       const int cin4 = cin / 4;
       const int sourceHeight = height / inputScale, sourceWidth = width / inputScale;
       const device half4* input4 = (const device half4*)input + n * sourceHeight * sourceWidth * cin4;
@@ -76,12 +78,12 @@ enum FrameGenerationFusedConv {
                 v = float4(input4[(iy * width + ix) * cin4 + k]);
               }
               const device half4* wk = w + k * cout;
-              for (int c = 0; c < 8; ++c) {
+              for (int c = 0; c < active; ++c) {
                 part[c] += dot(v, float4(wk[c]));
               }
             }
           }
-          for (int c = 0; c < 8; ++c) {
+          for (int c = 0; c < active; ++c) {
             float value = part[c] + float(bias[group * 8 + c]);
             if (flags & 1u) { value = clamp(value < 0.0f ? value * 0.01f : value, -6.0f, 6.0f); }
             if (flags & 2u) { value += float(res[((y * width + x) * cout) + group * 8 + c]); }
@@ -253,7 +255,10 @@ enum FrameGenerationFusedConv {
   }
 
   /// `x` [N,H,W,cin] fp16 (cin == layer.cin) -> [N,H,W,cout] or [N,H/2,W/2,cout] with `pool`.
-  static func apply(_ x: MLXArray, _ layer: Layer, activation: Bool, residual: MLXArray? = nil, pool: Bool = false, upsample: Bool = false) -> MLXArray {
+  static func apply(_ x: MLXArray, _ layer: Layer, activation: Bool, residual: MLXArray? = nil,
+    pool: Bool = false, upsample: Bool = false, motionOnly: Bool = false
+  ) -> MLXArray {
+    precondition(!motionOnly || layer.cout == 8)
     precondition(x.dim(3) == layer.cin, "fused conv expects \(layer.cin) input channels, got \(x.dim(3))")
     let inputScale = upsample ? 2 : 1
     let (n, h, w) = (x.dim(0), x.dim(1) * inputScale, x.dim(2) * inputScale)
@@ -268,6 +273,7 @@ enum FrameGenerationFusedConv {
     var flags: UInt32 = activation ? 1 : 0
     if residual != nil { flags |= 2 }
     if pool { flags |= 4 }
+    if motionOnly { flags |= 8 }
     let params = MLXArray([UInt32(h), UInt32(w), UInt32(outH), UInt32(outW), UInt32(n)])
     let count = n * outH * outW * (layer.cout / 8)
     let res = residual ?? layer.bias   // any array when unused; never read
