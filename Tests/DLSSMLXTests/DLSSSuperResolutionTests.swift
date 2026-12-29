@@ -24,6 +24,49 @@ final class DLSSSuperResolutionTests: XCTestCase {
     }
   }
 
+  func testPackedAttentionPreservesEachRoundedHeadContribution() {
+    MLXRandom.seed(541)
+    for windows in [1, 3, 17] {
+      checkPackedAttention(windows: windows)
+    }
+  }
+
+  private func checkPackedAttention(windows: Int) {
+    for (index, channels) in DLSSSuperResolver.channels.enumerated() {
+      let stage = index + 1
+      let heads = DLSSSuperResolver.heads[index]
+      let fixed = [1, 2, 11].contains(stage)
+      func tensor(_ shape: [Int]) -> MLXArray {
+        MLXRandom.uniform(-0.25..<0.25, shape).asType(.float16)
+      }
+      var weights = [String: MLXArray]()
+      let x = tensor([windows, 64, channels])
+      let bias = tensor(stage == 1 || stage == 11 ? x.shape : [channels])
+      var expected = bias
+      for head in 0..<heads {
+        func weight(_ name: String, _ shape: [Int]) -> MLXArray {
+          let value = tensor(shape)
+          weights["\(stage).\(name)\(head)"] = value
+          return value
+        }
+        let v = SRProjection.apply(x, weight("v", [channels, 32]), nil)
+        var p = weight("position", [64, 64])
+        if !fixed {
+          let q = SRProjection.apply(x, weight("q", [channels, 32]), nil)
+          let k = SRProjection.apply(x, weight("k", [channels, 32]), nil)
+          p = SRWindowOperations.probabilities(SRProjection.apply(q, k.transposed(0, 2, 1), p))
+        }
+        let value = SRProjection.apply(p, v, nil)
+        expected = SRProjection.apply(value, weight("projection", [32, channels]), expected)
+      }
+      let packed = SRPackedAttention(weights: weights, stage: stage, heads: heads)
+      let actual = packed(x, bias: bias)
+      XCTAssertEqual(actual.shape, expected.shape)
+      let mismatch = (actual.view(dtype: .uint16) .!= expected.view(dtype: .uint16)).sum()
+      XCTAssertEqual(mismatch.item(Int32.self), 0, "stage \(stage), windows \(windows)")
+    }
+  }
+
   func testFusedSRRowOperationsPreserveHalfRounding() {
     func match(_ actual: MLXArray, _ expected: MLXArray, _ op: String) {
       XCTAssertEqual(actual.shape, expected.shape)
