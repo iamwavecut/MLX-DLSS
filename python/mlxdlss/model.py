@@ -993,8 +993,11 @@ class NeuralRenderingModel(nn.Module):
             e4m3_round_trip(upsampled + skip_path), index, head_count=head_count
         )
 
-    def forward(self, input_value: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_value: torch.Tensor, *, stages: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
+        """Optionally retain stage boundaries for the MLX parity tests."""
         topology = self.topology
+        if stages is not None:
+            stages["input"] = input_value
         adapter = self.weight("block0.layer0.input_adapter_weight")
         value = _per_token(lambda tokens: tokens @ adapter, input_value)
         # The fused pre kernel runs the block-0 window attention on the full
@@ -1008,6 +1011,8 @@ class NeuralRenderingModel(nn.Module):
         block0_output = self._window(value, 0, head_count=1)
         del value
         full_resolution_skip = e4m3_round_trip(block0_output)
+        if stages is not None:
+            stages["full_skip"] = full_resolution_skip
         value = e4m3_round_trip(average_pool2(block0_output))
         del block0_output
 
@@ -1018,20 +1023,30 @@ class NeuralRenderingModel(nn.Module):
             for index in blocks[:-1]:
                 value = self._window(value, index, head_count=head_count)
             skips.append(value)
+            if stages is not None:
+                stages[f"skip{stage}"] = value
             value = self._downsample_window(value, blocks[-1], head_count=head_count)
+            if stages is not None:
+                stages[f"enc{stage + 1}_in" if stage < 3 else "enc_latent"] = value
 
         for index in topology.split_encoder:
             value = self._split_window(value, index)
         split_skip = value
+        if stages is not None:
+            stages["split_skip"] = value
         value = pad_spatial_end(value, 8)
         value = downsample(
             value,
             weight=self.weight(f"block{topology.split_encoder[-1]}.layer4.weight"),
         )
         value = e4m3_round_trip(value)
+        if stages is not None:
+            stages["split_latent"] = value
         for index in topology.global_stage:
             value = self._global(value, index)
 
+        if stages is not None:
+            stages["global_out"] = value
         bridge = f"block{topology.bridge}.layer0"
         value = decoder_input_merge(
             value @ self.weight(f"{bridge}.conv_weight"),
@@ -1039,15 +1054,21 @@ class NeuralRenderingModel(nn.Module):
             skip_sine=self.weight(f"{bridge}.inp_upsample_sin"),
         )
         value = e4m3_round_trip(value)
+        if stages is not None:
+            stages["bridge_out"] = value
         for index in topology.split_decoder:
             value = self._split_window(value, index)
 
+        if stages is not None:
+            stages["split_decoder_out"] = value
         for stage in reversed(range(len(_topology.ENCODER_CHANNELS))):
             head_count = _topology.HEADS[_topology.ENCODER_CHANNELS[stage]]
             blocks = topology.decoder_stage(stage)
             value = self._upsample_window(value, skips[stage], blocks[0], head_count=head_count)
             for index in blocks[1:]:
                 value = self._window(value, index, head_count=head_count)
+            if stages is not None:
+                stages[f"dec{stage}_out"] = value
 
         value = nearest_upsample2_crop(
             value,

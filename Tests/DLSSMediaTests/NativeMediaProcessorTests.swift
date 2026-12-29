@@ -31,6 +31,7 @@ final class NativeMediaProcessorTests: XCTestCase, @unchecked Sendable {
       let output = directory.appendingPathComponent("\(order.rawValue).mp4")
       let result = try await processor.processVideo(input: input, output: output, options: options)
       XCTAssertEqual(result.inputFrames, 4)
+      XCTAssertEqual(try XCTUnwrap(result.millisecondsPerInputFrame), result.elapsedSeconds * 250, accuracy: 1e-8)
       XCTAssertEqual(result.outputFrames, 7)
       XCTAssertEqual(result.motionBackend, "zero")
       let rate = options.slowMotion ? 30.0 : 60.0

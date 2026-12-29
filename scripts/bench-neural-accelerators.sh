@@ -20,7 +20,9 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 
 default_weights="$project_root/weights/dlssnr-small-weights-logical.safetensors"
+[[ -f "$default_weights" ]] || default_weights="$project_root/weights/NeuralRendering-Small.dlssmodel/weights.safetensors"
 [[ -f "$default_weights" ]] || default_weights="$project_root/weights/dlssnr-weights-logical.safetensors"
+[[ -f "$default_weights" ]] || default_weights="$project_root/weights/NeuralRendering.dlssmodel/weights.safetensors"
 export MLXDLSS_LOGICAL_WEIGHTS="${MLXDLSS_LOGICAL_WEIGHTS:-$default_weights}"
 if [[ ! -f "$MLXDLSS_LOGICAL_WEIGHTS" ]]; then
   echo "logical weights not found: $MLXDLSS_LOGICAL_WEIGHTS (set MLXDLSS_LOGICAL_WEIGHTS)" >&2
@@ -28,6 +30,10 @@ if [[ ! -f "$MLXDLSS_LOGICAL_WEIGHTS" ]]; then
 fi
 export MLXDLSS_PERF_SPIKE=1
 rounds="${BENCH_ROUNDS:-6}"
+
+[[ "$rounds" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid BENCH_ROUNDS" >&2; exit 64; }
+export MLXDLSS_PERF_SHAPES="${MLXDLSS_PERF_SHAPES:-768x1024,1088x1920}"
+[[ "$MLXDLSS_PERF_SHAPES" =~ ^[1-9][0-9]*x[1-9][0-9]*(,[1-9][0-9]*x[1-9][0-9]*)*$ ]] || exit 64
 
 swift build -c release --build-tests -Xswiftc -enable-testing >/dev/null
 bin_path="$(swift build -c release --show-bin-path)"
@@ -69,17 +75,33 @@ run_config() { # LABEL=ENV;ENV  TEST  [extra env...]
 work="$(mktemp -d "${TMPDIR:-/tmp}/mlxdlss-bench.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
+for spec in "${configs[@]}"; do
+  [[ "$spec" =~ ^[a-zA-Z0-9_-]+= ]] || { echo "Invalid benchmark label: $spec" >&2; exit 64; }
+  mkdir "$work/${spec%%=*}" || { echo "Duplicate label: ${spec%%=*}" >&2; exit 64; }
+  IFS=';' read -r -a assignments <<<"${spec#*=}"
+  for assignment in "${assignments[@]}"; do
+    [[ "$assignment" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || exit 64
+  done
+done
+check_output() {
+  local prefix="$1"
+  grep -E "^$prefix " "$work/log" || { cat "$work/log" >&2; return 1; }
+  [[ "$(grep -c "^$prefix " "$work/log")" -eq 6 ]] || { echo "Incomplete $prefix run" >&2; return 1; }
+}
+
 echo "== outputs (first configuration is the reference)"
 reference_dir=""
 for spec in "${configs[@]}"; do
   label="${spec%%=*}"
-  run_config "$spec" "WholeFrameDigestTests/testWholeFrameDigests" "MLXDLSS_DIGEST_DUMP=$work/$label" | grep -E "^digest |error" || true
+  run_config "$spec" "WholeFrameDigestTests/testWholeFrameDigests" "MLXDLSS_DIGEST_DUMP=$work/$label" >"$work/log" || { cat "$work/log" >&2; exit 1; }
+  check_output digest
   if [[ -z "$reference_dir" ]]; then
     reference_dir="$work/$label"
   else
     echo "-- $label vs ${configs[0]%%=*}"
     MLXDLSS_DIGEST_COMPARE="$reference_dir,$work/$label" xcrun xctest \
-      -XCTest DLSSMLXTests.WholeFrameDigestTests/testCompareDumpedOutputs "$bundle" 2>&1 | grep -E "^digest-compare|error" || true
+      -XCTest DLSSMLXTests.WholeFrameDigestTests/testCompareDumpedOutputs "$bundle" >"$work/log" 2>&1 || { cat "$work/log" >&2; exit 1; }
+    check_output digest-compare
   fi
 done
 
@@ -94,8 +116,14 @@ for ((round = 0; round < rounds; round++)); do
   fi
   for spec in "${ordered[@]}"; do
     label="${spec%%=*}"
-    run_config "$spec" "PerfSpikeKernelTimingTests/testWholeFrame" |
-      sed -nE "s/^perf-spike whole frame ([0-9x]+): ([0-9.]+) ms.*/$label \1 \2/p" >>"$results"
+    run_config "$spec" "PerfSpikeKernelTimingTests/testWholeFrame" >"$work/log" || { cat "$work/log" >&2; exit 1; }
+    awk -v shapes="$MLXDLSS_PERF_SHAPES" '
+      BEGIN { n = split(shapes, expected, ",") }
+      /^perf-spike whole frame / { if ($4 != expected[++i] ":" || $5 + 0 <= 0) exit 1 }
+      END { if (i != n) exit 1 }
+    ' "$work/log" || { cat "$work/log" >&2; echo "Incomplete timing for $label" >&2; exit 1; }
+
+    sed -nE "s/^perf-spike whole frame ([0-9x]+): ([0-9.]+) ms.*/$label \1 \2/p" "$work/log" >>"$results"
   done
 done
 sort -k2,2 -k1,1 -k3,3n "$results" | awk '
@@ -103,7 +131,7 @@ sort -k2,2 -k1,1 -k3,3n "$results" | awk '
   END {
     for (key in n) {
       split(key, parts, " ")
-      median = v[key, int((n[key] + 1) / 2)]
+      median = (v[key, int((n[key] + 1) / 2)] + v[key, int((n[key] + 2) / 2)]) / 2
       printf "%-10s %-10s min %7.1f ms  median %7.1f ms  (%d samples)\n", parts[1], parts[2], v[key, 1], median, n[key]
     }
   }' | sort

@@ -52,9 +52,6 @@ def convert_weights(
     height: int = 128,
     width: int = 128,
 ) -> None:
-    import coremltools as ct
-    import numpy as np
-
     weights_path = pathlib.Path(weights_path)
     destination = pathlib.Path(destination)
     if min(height, width) < 128 or height % 64 or width % 64:
@@ -69,6 +66,9 @@ def convert_weights(
         )
     if precision not in {"float16", "float32"}:
         raise ValueError("precision must be float16 or float32")
+
+    import coremltools as ct
+    import numpy as np
 
     with safe_open(str(weights_path), framework="pt", device="cpu") as source:
         source_format = (source.metadata() or {}).get("format", "unknown")

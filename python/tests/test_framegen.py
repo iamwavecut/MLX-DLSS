@@ -36,6 +36,17 @@ class FrameGenTests(unittest.TestCase):
         cls.weights = synthetic_framegen_weights()
         cls.fg = FrameGenerator(cls.weights, device="cpu")
 
+    def test_byte_tensors_match_numpy_without_clipping(self):
+        image = np.full((32, 48, 3), (12, 118, 230), np.uint8)
+        tensor = torch.from_numpy(image)
+        chw = tensor.permute(2, 0, 1)
+        expected = chw.float()[None] / 255
+        for frame in (image, tensor, chw, chw[None], expected):
+            torch.testing.assert_close(self.fg._to_tensor(frame), expected)
+        torch.testing.assert_close(self.fg.interpolate(tensor, chw), expected)
+        np.testing.assert_array_equal(self.fg.generate(chw[None], tensor)[0], image)
+        np.testing.assert_array_equal(self.fg.generate_pairs([tensor, image])[0][0], image)
+
     def test_tensor_list_matches_synthetic_shapes(self):
         self.assertEqual(sorted(FRAMEGEN_TENSORS), sorted(self.weights))
 
