@@ -1,6 +1,86 @@
 # Profiling native inference on Apple Silicon
 
-These measurements compare release builds on one M2 Max running macOS 27.2
+## Export timings for 0.3.2
+
+The [README](../README.md#performance-on-apple-m2-max) shows median export times on an Apple M2 Max
+with 38 GPU cores and 64 GB of unified memory. We used macOS 27.2.1, MLX Swift 0.33.1
+and the native CLI from [0.3.2](https://github.com/iamwavecut/MLX-DLSS/releases/tag/v0.3.2).
+Each run started a new process. We varied the order of the eight pipelines between rounds.
+
+Both clips use the FFmpeg `testsrc2` pattern at 1920×1080 and 30 fps.
+The CLI read ProRes 422 LT and wrote ProRes 422 HQ without audio.
+Neural rendering and DLSS SR used temporal history and automatic motion.
+The CLI reported VideoToolbox for those runs. All effects used their default settings apart from the specified FG factor.
+
+Each cell lists individual export times in seconds, in run order.
+The CLI reports `elapsedSeconds` from opening the input through saving the output.
+This includes model setup and excludes process startup. We used the unrounded times for the medians and throughput.
+
+| Pipeline | 30 frames (1 s) | 150 frames (5 s) |
+| --- | --- | --- |
+| Neural rendering · Small | 11.348, 3.398, 3.308, 3.198, 4.554 | 18.584, 11.555, 15.042 |
+| Neural rendering · HT | 5.408, 5.249, 5.121, 5.541, 7.366 | 23.279, 20.691, 22.385 |
+| Frame generation 2× | 0.908, 0.889, 0.825, 0.866, 2.521 | 4.430, 3.023, 2.871 |
+| Frame generation 4× | 1.537, 1.454, 1.473, 1.464, 1.708 | 5.949, 6.586, 6.630 |
+| DLSS SR 2× | 2.946, 2.730, 2.807, 2.820, 2.738 | 10.521, 9.941, 10.329 |
+| RTX VSR 2× | 1.393, 1.408, 1.324, 1.297, 1.452 | 5.296, 6.153, 5.200 |
+| Small → FG 2× | 3.851, 3.939, 3.677, 3.615, 6.687 | 13.518, 15.741, 13.183 |
+| FG 2× → DLSS SR 2× | 6.318, 6.001, 5.842, 6.075, 8.842 | 25.446, 24.662, 25.363 |
+
+We checked the output size and frame count with ffprobe.
+For each pipeline and clip length, the first and last runs produced identical decoded video hashes.
+Clip length, codec and other work on the Mac can all affect timing.
+Setup alone took 7.31 s in the slowest Small run on the 1 s clip.
+The 5 s runs for Small alone ranged from 11.56 to 18.58 s.
+All three Small + FG runs fell inside that range. The lower median for the
+combination does not show that adding FG makes rendering faster.
+
+### Run the benchmark
+
+Build the [native CLI](../README.md#macos-quick-start) and prepare the [weights](../README.md#weights)
+for the effect you want to test. Run this example from the repository root with FFmpeg on your path.
+
+```sh
+frames=30
+work=$(mktemp -d)
+ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v "$frames" \
+  -c:v prores_ks -profile:v 1 -pix_fmt yuv422p10le "$work/input.mov"
+for run in 1 2 3 4 5; do
+  .build/release/mlxdlss process-video "$work/input.mov" \
+    --output "$work/sr-$run.mov" --codec prores --audio off --frames "$frames" \
+    --sr-model weights/dlss-sr.srmodel
+done
+```
+
+For the 5 s clip, set `frames=150` and use `for run in 1 2 3`.
+Use the median `elapsedSeconds` from the JSON results. Divide the input frame count by that value for input fps.
+The output files stay in `$work`.
+
+For the other pipelines, replace `--sr-model` and its path with the corresponding [CLI options](../README.md#cli).
+Use `NeuralRendering.dlssmodel` for HT or set `--factor 4` for 4× frame generation.
+For combined runs, pass both sets of options and keep the default order.
+
+### Still images
+
+For the image test, we generated a single 1920×1080 PNG from the same pattern.
+
+    ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 1 "$work/in.png"
+
+Use the [process-image example](../README.md#cli) with this input and a new PNG output path for each run.
+For HT, switch to `weights/NeuralRendering.dlssmodel`. For RTX VSR, use `--vsr-weights weights/vsr.safetensors` alone.
+Each run includes image decoding, model setup, processing and PNG encoding.
+Small and HT used the natural profile and kept the input size. RTX VSR produced a 3840×2160 image.
+
+| Pipeline | Time per image (s) | Median |
+| --- | --- | ---: |
+| Small | 2.542, 0.869, 0.859, 0.879, 1.152 | 0.88 s |
+| HT | 1.579, 1.356, 1.053, 2.981, 2.254 | 1.58 s |
+| RTX VSR 2× | 1.012, 0.960, 0.953, 3.246, 1.303 | 1.01 s |
+
+## Earlier benchmarks
+
+The following 12-frame comparisons [predate 0.1.0](https://github.com/iamwavecut/MLX-DLSS/commit/89eaab1b08b14b542284fbdbd11217471086fcae).
+They compare release builds on one M2 Max running macOS 27.2
 and MLX Swift 0.33.1. The baseline is [a19447e](https://github.com/iamwavecut/MLX-DLSS/commit/a19447ec64d30b506b9a224f88c3ebc16951177c).
 Use the same model packages, input and power settings for both builds.
 The figures include startup, motion, decode and encode. Other GPUs, codecs,
