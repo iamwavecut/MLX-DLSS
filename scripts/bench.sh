@@ -17,8 +17,13 @@ fi
 export MLXDLSS_PERF_SPIKE=1
 # The small network (the 310.9.16 default) unless MLXDLSS_LOGICAL_WEIGHTS names another; HT if small is absent.
 default_weights="$project_root/weights/dlssnr-small-weights-logical.safetensors"
+[[ -f "$default_weights" ]] || default_weights="$project_root/weights/NeuralRendering-Small.dlssmodel/weights.safetensors"
 [[ -f "$default_weights" ]] || default_weights="$project_root/weights/dlssnr-weights-logical.safetensors"
+[[ -f "$default_weights" ]] || default_weights="$project_root/weights/NeuralRendering.dlssmodel/weights.safetensors"
 export MLXDLSS_LOGICAL_WEIGHTS="${MLXDLSS_LOGICAL_WEIGHTS:-$default_weights}"
+[[ -f "$MLXDLSS_LOGICAL_WEIGHTS" ]] || { echo "Missing logical weights" >&2; exit 66; }
+swift build -c release --build-tests -Xswiftc -enable-testing
+MLXDLSS_PREPARE_SKIP_SWIFT_BUILD=1 MLXDLSS_BUILD_CONFIGURATION=release scripts/prepare-mlx-metallib.sh
 filter="PerfSpikeKernelTimingTests/($(IFS='|'; echo "${tests[*]}"))"
 if [[ $sleep_display -eq 1 ]]; then
   caffeinate -s -w $$ &

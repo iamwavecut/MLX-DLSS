@@ -89,11 +89,13 @@ public struct MediaProcessingResult: Codable, Sendable {
   public let elapsedSeconds: Double
   public let motionBackend: String
   public var timing: MediaStageTiming? = nil
+  public var millisecondsPerInputFrame: Double? = nil
 }
 
 /// Wall time spent awaiting each stage, including GPU completion where required.
 /// Setup and cold kernel compilation remain visible in end-to-end latency.
-/// Audio runs concurrently, so stage times are not an additive wall-time total.
+/// Rendering can enqueue work completed during a later stage. Use
+/// millisecondsPerInputFrame for throughput across all overlapping stages.
 public struct MediaStageTiming: Codable, Sendable {
   public var setupSeconds: Double = 0
   public var decodingSeconds: Double = 0

@@ -15,6 +15,9 @@ Both backends conform to `NeuralRenderBackend`, so a host swaps the head
 (`MLXNeuralRenderer` or `CoreMLNeuralRenderer`) or the temporal path without
 touching its own frame loop.
 
+See [live rendering](live-rendering.md) for a bounded queue, per-frame
+controls, engine depth, shared optical flow, C calls and Python batches.
+
 ## Network geometry
 
 The checkpoint runs on a network extent of at least `320×320` and multiples of
@@ -491,3 +494,64 @@ Experiments excluded from the default path:
   added 0.0037–0.0072 mean RGB error, max 0.064, on 16 frames. A linear correction
   did not help. This used fresh encoder inputs and independent-frame rendering;
   a learned replacement needs a separate training corpus and temporal quality gate.
+
+## Metal 4.1 experiments and end-to-end timing
+
+MLX Swift 0.33.1 selects Metal 4.1 on macOS 27. The optional kernels adapt
+[Laurent00TT's work](https://github.com/Laurent00TT/dlss5-metal/tree/8297bf8674f5d3f4ccd69849774614bdddacd1e0/runtime/Sources/DLSSMLX).
+They need no patch to MLX. Both switches default to off.
+
+- `MLXDLSS_NATIVE_E4M3=1` uses Metal FP8 conversion in fused kernels. A GPU
+  probe checks all 65,536 half patterns against the existing conversion.
+- `MLXDLSS_TENSOR_GLOBAL=1` uses two passes of TensorOps global attention
+  for a single image. The kernel queries the coordinates of each cooperative
+  tensor element. Consecutive elements can belong to different rows on
+  earlier GPUs. The existing projections still use half precision.
+
+The runtime retains the existing path if a probe fails. The benchmark
+rejects an unavailable configuration. Test the switches independently
+before combining them.
+
+```sh
+scripts/bench-neural-accelerators.sh 'base=' 'native=MLXDLSS_NATIVE_E4M3=1' \
+  'tensor=MLXDLSS_TENSOR_GLOBAL=1' 'both=MLXDLSS_NATIVE_E4M3=1;MLXDLSS_TENSOR_GLOBAL=1'
+```
+
+For video, compare `millisecondsPerInputFrame`. This is
+`1000 * elapsedSeconds / inputFrames`. The rendering timer can stop after
+the GPU accepts work. A later stage can pay the cost of waiting for that
+work. Use the same input, codec and motion settings for every run.
+
+### M2 Max, macOS 27.2, Small
+
+| Configuration | Network at 1920 × 1088, ms | 1080p video, ms per input frame |
+| --- | ---: | ---: |
+| Default | 64.2 | 87.2 |
+| TensorOps global attention | 70.2 | 98.2 |
+| Native E4M3 | 113.3 | 135.7 |
+| Both | 116.2 | 138.3 |
+
+Network times are the median of two rounds, each the best of five warm
+evaluations. Video times are the median of three separate jobs. Each job
+used 30 frames of FFmpeg `testsrc2`, ProRes input and output, zero motion
+and no audio. The jobs include startup and encoding. All 12 decoded videos
+had the same SHA-256 digest. These results do not predict performance on
+M5 or M6.
+
+The Small network produced the same float16 outputs with both MLX Swift
+versions and all four configurations on six test inputs. The HT network
+matched the default with both switches on. Tests cover two inputs at each
+of 384 × 384, 1024 × 768 and 1920 × 1088.
+
+### PyTorch comparison
+
+Run `MLXDLSS_PYTHON=/absolute/path/to/python scripts/verify-local.sh` with
+the local model packages in `weights/`. The comparison feeds identical
+PyTorch inputs to each MLX stage, then checks the complete graph and a
+separate RGB frame. On the 256 × 256 sine fixture, the largest stage
+relative MAE was 0.020 for Small and 0.065 for HT. On the 128 × 128 raw
+fixture the relative MAE was 0.109 and 0.044. E4M3 rounding can amplify
+small changes across stages. On a 192 × 128 RGB ramp and checker pattern,
+the mean absolute errors were 0.0049 and 0.0074 on a 0 to 1 scale.
+These checks compare two implementations. They do not establish parity
+with an external renderer.

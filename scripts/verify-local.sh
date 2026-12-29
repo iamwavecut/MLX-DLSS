@@ -12,15 +12,19 @@ weights=()
 if [[ -n "${MLXDLSS_LOGICAL_WEIGHTS:-}" ]]; then
   weights=("$MLXDLSS_LOGICAL_WEIGHTS")
 else
-  for name in dlssnr-small-weights-logical dlssnr-weights-logical; do
-    if [[ -f "$project_root/weights/$name.safetensors" ]]; then weights+=("$project_root/weights/$name.safetensors"); fi
+  for suffix in "-Small" ""; do
+    name="dlssnr-weights-logical"
+    [[ -z "$suffix" ]] || name="dlssnr-small-weights-logical"
+    file="$project_root/weights/$name.safetensors"
+    [[ -f "$file" ]] || file="$project_root/weights/NeuralRendering$suffix.dlssmodel/weights.safetensors"
+    if [[ -f "$file" ]]; then weights+=("$file"); fi
   done
 fi
 swift build -c release --build-tests -Xswiftc -enable-testing
 bin_path="$(swift build -c release --show-bin-path)"
 # Always refresh: a colocated library from another MLX version would shadow the build's own.
 MLXDLSS_PREPARE_SKIP_SWIFT_BUILD=1 MLXDLSS_BUILD_CONFIGURATION=release \
-  scripts/prepare-mlx-metallib.sh "$bin_path" "$bin_path/MLXDLSSPackageTests.xctest/Contents/MacOS"
+  scripts/prepare-mlx-metallib.sh
 if [[ ${#weights[@]} -eq 0 ]]; then
   echo "external weights: not found, external-weight cases will skip" >&2
   swift test -c release -Xswiftc -enable-testing --skip-build
@@ -34,7 +38,16 @@ scripts/audit-public-tree.sh .
 python="${MLXDLSS_PYTHON:-}"
 if [[ -z "$python" && -x "$project_root/.venv/bin/python" ]]; then python="$project_root/.venv/bin/python"; fi
 if [[ -n "$python" ]]; then
-  (cd python && "$python" -m unittest discover -s tests -t . -p 'test_*.py')
+  export MLXDLSS_BINARY="$bin_path/mlxdlss"
+  if [[ -z "${MLXDLSS_LOGICAL_WEIGHTS:-}" ]]; then
+    for package in "$project_root"/weights/NeuralRendering{,-Small}.dlssmodel; do
+      if [[ -f "$package/weights.safetensors" ]]; then
+        MLXDLSS_LOGICAL_WEIGHTS="$package/weights.safetensors" MLXDLSS_NEURAL_RENDERING_PACKAGE="$package" \
+          "$python" -m unittest Tests.ToolsTests.test_neural_rendering_reference.NeuralRenderingReferenceTests.test_external_full_model_matches_mlx_head
+      fi
+    done
+  fi
+  "$python" -m unittest discover -s python/tests -t python -p 'test_*.py'
 else
   echo "python tests: skipped (set MLXDLSS_PYTHON or create .venv)" >&2
 fi

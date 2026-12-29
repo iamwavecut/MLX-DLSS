@@ -20,6 +20,10 @@ weights are included or downloaded.
 
 ## Changelog
 
+- **Live rendering**. [Use a Swift session, call it from C or stream Python batches](docs/live-rendering.md).
+  Share motion across sizes, supply engine depth and motion, and preserve
+  selected pixels with a mask. The optional Metal 4.1 kernels require macOS 27.
+
 - **2026-11-23**: MLX 0.33 with the same output; the app ships MLX's 4.7 MB
   runtime-compiled kernel library instead of the full one (155 → 68 MB).
   `mlxdlss device` shows whether MLX uses the GPU Neural Accelerators of M5
@@ -43,7 +47,7 @@ the app. Other platforms use the portable Python pipeline.
 
 ## macOS quick start
 
-Requires Apple Silicon, macOS 26+ and Xcode with Swift 6.2+. CMake and Ninja are
+Requires Apple Silicon, macOS 26+ and Xcode with Swift 6.3+. CMake and Ninja are
 needed only when `swift build` does not compile MLX's Metal library itself, as
 with Xcode 26.6 (see `scripts/prepare-mlx-metallib.sh`).
 
@@ -122,7 +126,7 @@ audio. Existing output files are preserved. [More options and APIs](docs/embeddi
 
 | Rendering control | Default | Effect |
 | --- | --- | --- |
-| `--profile` | `standard` | `standard`, `natural`, `cinematic`, `neutral` |
+| `--profile` | `natural` for images, `standard` for video | `standard`, `natural`, `cinematic`, `neutral` |
 | `--processing-scale` | `1` | More detail at higher cost; range 1–4 |
 | `--detail-strength` | `1` | Strength of fine changes; range 0–8 |
 | `--colour-strength` | `1` | Strength of broad colour changes; range 0–4 |
@@ -180,6 +184,7 @@ See [measurements and experiments](docs/embedding.md#performance),
 
 ## Docs and development
 
+- [Live rendering, C and Python integration](docs/live-rendering.md)
 - [Swift API and native media](docs/embedding.md)
 - [Frame generation](docs/frame-generation.md)
 - [Super resolution: RTX VSR and DLSS SR](docs/super-resolution.md)

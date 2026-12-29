@@ -210,9 +210,10 @@ class FrameGenerator:
                 x = x[None]
         else:
             arr = np.asarray(frame)
-            if arr.dtype == np.uint8:
-                arr = arr.astype(np.float32) / 255.0
-            x = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)[None]
+            x = torch.from_numpy(np.require(arr, requirements=["C", "W"])).permute(2, 0, 1)[None]
+        # Normalize before converting to the model precision, for NumPy and torch alike.
+        if x.dtype == torch.uint8:
+            return (x.to(self.device, torch.float32) / 255.0).to(self.dtype)
         return x.to(self.device, self.dtype)
 
     @torch.no_grad()
@@ -240,7 +241,7 @@ class FrameGenerator:
         return [frames[i] for i in range(n)]
 
     @torch.no_grad()
-    def generate_pairs(self, frames: list[np.ndarray], factor: int = 2, *, as_uint8: bool = True) -> list[list[np.ndarray]]:
+    def generate_pairs(self, frames: list[np.ndarray | torch.Tensor], factor: int = 2, *, as_uint8: bool = True) -> list[list[np.ndarray]]:
         """For consecutive frames f0..fk, the generated frames of every pair (f_i, f_{i+1}) in one batch
         of (k * (factor - 1)) samples; returns one list per pair. ``as_uint8=False``
         preserves float32 RGB for following effects, without intermediate quantization."""

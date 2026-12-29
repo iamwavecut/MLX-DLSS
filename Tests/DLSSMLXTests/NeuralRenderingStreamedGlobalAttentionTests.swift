@@ -4,6 +4,33 @@ import XCTest
 @testable import DLSSMLX
 
 final class NeuralRenderingStreamedGlobalAttentionTests: XCTestCase {
+  func testNativeRoundingOnEveryHalf() throws {
+    guard #available(macOS 27, *) else { throw XCTSkip("Metal 4.1 required") }
+    if !NeuralRenderingNativeE4M3.supported {
+      XCTAssertFalse(NeuralRenderingNativeE4M3.enabled)
+      if ProcessInfo.processInfo.environment["MLXDLSS_NATIVE_E4M3"] == "1" {
+        XCTFail("Requested native E4M3 failed the GPU probe")
+      } else {
+        throw XCTSkip("This GPU cannot reproduce the reference E4M3 conversion")
+      }
+    }
+  }
+
+  func testTensorGlobalAttentionOnPublishedHeads() throws {
+    guard NeuralRenderingTensorGlobalAttention.supported else {
+      throw XCTSkip("This GPU cannot run the FP8 TensorOps kernel with the required layout")
+    }
+    for tokens in [2, 34, 66, 128, 510, 640, 1040, 2160] {
+      let (q, k, v) = inputs(tokens: tokens, heads: 2, batches: 1)
+      let expected = reference(query: q, key: k, value: v)
+        .transposed(0, 2, 1, 3).reshaped([1, tokens, 64])
+      let actual = NeuralRenderingTensorGlobalAttention.apply(query: q, key: k, value: v)
+      let maximum = abs(actual - expected).max().item(Float.self)
+      print("global-ab \(tokens) max \(maximum)")
+      XCTAssertEqual(maximum, 0)
+    }
+  }
+
   func testStreamedAttentionMatchesFullGlobalReferenceIncludingRaggedTiles() {
     for tokens in [2, 6, 32, 34, 128, 510, 2040] {
       let tensors = inputs(tokens: tokens, heads: 2)

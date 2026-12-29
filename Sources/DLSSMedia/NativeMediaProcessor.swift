@@ -277,8 +277,10 @@ public actor NativeMediaProcessor {
       try FileManager.default.moveItem(at: temporary, to: output)
       await reader.cancel()
       await audio?.cancel()
+      let elapsed = seconds(since: started)
       return MediaProcessingResult(output: output, inputFrames: inputFrames, outputFrames: outputFrames,
-        sceneResets: resets, elapsedSeconds: seconds(since: started), motionBackend: srFlow?.backend ?? flow?.backend ?? "disabled", timing: timing)
+        sceneResets: resets, elapsedSeconds: elapsed, motionBackend: srFlow?.backend ?? flow?.backend ?? "disabled",
+        timing: timing, millisecondsPerInputFrame: inputFrames > 0 ? elapsed * 1000 / Double(inputFrames) : nil)
     } catch {
       audioTask.cancel()
       await writer.cancel()

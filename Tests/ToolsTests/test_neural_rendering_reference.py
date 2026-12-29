@@ -508,46 +508,61 @@ class NeuralRenderingReferenceTests(unittest.TestCase):
         "set external neural-rendering paths to run full parity",
     )
     def test_external_full_model_matches_mlx_head(self):
-        model = neural_rendering_reference.load_model(
-            pathlib.Path(os.environ["MLXDLSS_LOGICAL_WEIGHTS"])
-        ).eval()
-        input_values = (
-            np.sin(np.arange(128 * 128 * 16, dtype=np.float32) * 0.001)
-            .reshape(1, 128, 128, 16)
-            .astype("<f4")
-        )
-        with torch.inference_mode():
-            expected = model(torch.from_numpy(input_values.copy())).numpy()
+        from mlxdlss.pipeline import NeuralRenderingPipeline
+        from safetensors.torch import save_file
 
+        weights = pathlib.Path(os.environ["MLXDLSS_LOGICAL_WEIGHTS"])
+        package = os.environ["MLXDLSS_NEURAL_RENDERING_PACKAGE"]
+        executable = pathlib.Path(os.environ.get("MLXDLSS_BINARY", REPOSITORY_ROOT / ".build/debug/mlxdlss")).resolve()
+        model = neural_rendering_reference.load_model(weights).eval()
+        stages = {}
+        values = np.sin(np.arange(256 * 256 * 16, dtype=np.float32) * 0.001).reshape(1, 256, 256, 16)
+        with torch.inference_mode():
+            stages["output"] = model(torch.from_numpy(values), stages=stages)
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = pathlib.Path(temporary_directory)
-            input_path = root / "input.f32"
-            output_path = root / "output.f32"
-            input_values.tofile(input_path)
-            executable = REPOSITORY_ROOT / ".build/debug/mlxdlss"
-            subprocess.run(
-                [
-                    str(executable),
-                    "run",
-                    os.environ["MLXDLSS_NEURAL_RENDERING_PACKAGE"],
-                    "--input",
-                    str(input_path),
-                    "--input-format",
-                    "model",
-                    "--output",
-                    str(output_path),
-                    "--height",
-                    "128",
-                    "--width",
-                    "128",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            actual = np.fromfile(output_path, dtype="<f4").reshape(1, 128, 128, 4)
+            reference = root / "reference.safetensors"
+            save_file({k: v.contiguous().clone() for k, v in stages.items()}, reference)
+            # E4M3 rounding amplifies small differences. Test each stage with the
+            # same inputs first, then the accumulated error in both MLX graphs.
+            suite = executable.parent / "DLSSMLXTests.xctest"
+            if not suite.exists():
+                suite = executable.parent / "MLXDLSSPackageTests.xctest"
+            for name in ("testExternalStagesMatchTheTorchReference", "testExternalModelMatchesTheTorchReference"):
+                result = subprocess.run(
+                    ["xcrun", "xctest", "-XCTest", f"DLSSMLXTests.NeuralRenderingTopologyTests/{name}", str(suite)],
+                    env=dict(os.environ, MLXDLSS_NR_REFERENCE=str(reference), MLXDLSS_NR_STAGE_REFERENCE=str(reference)),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                print(result.stdout)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("nr-stage " if "Stages" in name else "nr-reference ", result.stdout)
 
-        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+            def render(frame, kind):
+                src, dst = root / "input.f32", root / f"{kind}.f32"
+                frame.astype("<f4").tofile(src)
+                subprocess.run([
+                    str(executable), "run", package, "--input", str(src), "--input-format", kind,
+                    "--output", str(dst), "--height", str(frame.shape[0]), "--width", str(frame.shape[1]),
+                    *(["--profile", "standard"] if kind == "rgb-first-frame" else []),
+                ], check=True)
+                return np.fromfile(dst, dtype="<f4")
+
+            # Retain the original 128x128 CLI fixture and check the visible RGB separately.
+            sample = values.reshape(-1)[:128 * 128 * 16].reshape(1, 128, 128, 16)
+            with torch.inference_mode():
+                expected = model(torch.from_numpy(sample)).numpy()
+            actual = render(sample[0], "model").reshape(expected.shape)
+            relative = np.abs(actual - expected).mean() / np.abs(expected).mean()
+            self.assertLess(relative, 0.25)
+            y, x = np.mgrid[:128, :192]
+            rgb = np.stack((x / 191, y / 127, (x // 23 + y // 17) % 2), axis=-1).astype(np.float32)
+            pipeline = NeuralRenderingPipeline.from_safetensors(weights, device="cpu", precision="reference")
+            expected = pipeline.enhance(rgb, profile="standard").image
+            actual = render(rgb, "rgb-first-frame").reshape(rgb.shape)
+            mae = np.abs(actual - expected).mean()
+            print(f"{weights.parent.name} raw relative MAE {relative:.6f}, RGB MAE {mae:.6f}")
+            self.assertLess(mae, 0.01)
 
 
 if __name__ == "__main__":

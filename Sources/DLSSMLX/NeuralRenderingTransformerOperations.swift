@@ -1480,7 +1480,10 @@ enum NeuralRenderingTransformerOperations {
   /// `MLXDLSS_FAST_E4M3=0` restores the float path (diagnostics).
   nonisolated(unsafe) static var fastE4M3Enabled: Bool =
     ProcessInfo.processInfo.environment["MLXDLSS_FAST_E4M3"] != "0"
-  static var e4m3MetalHeaderText: String { fastE4M3Enabled ? fastE4M3MetalHeader : e4m3MetalHeader }
+  static var e4m3MetalHeaderText: String {
+    if NeuralRenderingNativeE4M3.enabled { return NeuralRenderingNativeE4M3.metalHeader }
+    return fastE4M3Enabled ? fastE4M3MetalHeader : e4m3MetalHeader
+  }
   static var e4m3ReferenceMetalHeaderText: String { e4m3MetalHeader }
   static var e4m3FastMetalHeaderText: String { fastE4M3MetalHeader }
 
@@ -2104,7 +2107,10 @@ enum NeuralRenderingTransformerOperations {
 
     let projected = matmul(input, qkvWeight)
     let headChannels = channels / headCount
-    if streamedGlobalAttention, preciseSoftmax, attentionBias == nil,
+    let tensorGlobal = streamedGlobalAttention && preciseSoftmax && attentionBias == nil &&
+      symmetricLogitCap && logitCap == 3 && headChannels == 32 && projected.dtype == .float16 &&
+      batchCount == 1 && tokenCount >= 2 && NeuralRenderingTensorGlobalAttention.enabled
+    if !tensorGlobal, streamedGlobalAttention, preciseSoftmax, attentionBias == nil,
       symmetricLogitCap, logitCap == 3, headChannels == 32,
       projected.dtype == .float16, tokenCount.isMultiple(of: 2),
       NeuralRenderingStreamedGlobalAttention.projectedEnabled(tokens: tokenCount)
@@ -2130,6 +2136,11 @@ enum NeuralRenderingTransformerOperations {
       ? vendorCosinePublish(key)
       : e4m3RoundTrip(frameworkCosineNormalize(key))
     let publishedValue = e4m3RoundTrip(value)
+    if tensorGlobal {
+      let attended = NeuralRenderingTensorGlobalAttention.apply(
+        query: normalizedQuery, key: normalizedKey, value: publishedValue)
+      return matmul(attended, projectionWeight)
+    }
     if streamedGlobalAttention, preciseSoftmax, attentionBias == nil,
       symmetricLogitCap, logitCap == 3, headChannels == 32,
       normalizedQuery.dtype == .float16, tokenCount.isMultiple(of: 2),
