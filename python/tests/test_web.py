@@ -70,6 +70,26 @@ class EffectTests(unittest.TestCase):
 
 
 class JobQueueTests(unittest.TestCase):
+    def test_deleting_a_finished_job_before_final_save_keeps_the_queue_alive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = JobStore(pathlib.Path(directory))
+            first = store.create("one.png", [{"kind": "nr"}], data=b"first")
+            second = store.create("two.png", [{"kind": "nr"}], data=b"second")
+            save = store.save
+
+            def finish(job):
+                if job is first and job.state == "done":
+                    store.delete(job.id)
+                save(job)
+
+            with patch.object(store, "save", finish):
+                queue = JobQueue(store, lambda *_: [])
+                queue.submit(first)
+                queue.submit(second)
+                queue.close()
+            self.assertFalse(store.folder(first.id).exists())
+            self.assertEqual(JobStore(store.root).get(second.id).state, "done")
+
     def test_interrupted_save_preserves_the_last_complete_job(self):
         with tempfile.TemporaryDirectory() as directory:
             store = JobStore(pathlib.Path(directory))

@@ -114,7 +114,12 @@ class JobStore:
         path = self.folder(job.id) / "job.json"
         temporary = path.with_name(f".job-{uuid.uuid4().hex}.tmp")
         with self._lock:
+            # A user can delete a finished job before the worker's final save.
+            if job.id not in self._jobs:
+                return
             try:
+                if path.exists():
+                    temporary.touch(mode=path.stat().st_mode & 0o777, exist_ok=False)
                 temporary.write_text(json.dumps(job.to_dict(), indent=2))
                 with self._metadata_lock:
                     temporary.replace(path)
@@ -217,10 +222,11 @@ class JobQueue:
                     job.outputs = [p.name for p in outputs]
                     job.state, job.progress = "done", 1.0
             except Exception as error:  # the job must never take the worker down
-                job.state = "cancelled" if self._should_stop(job.id) else "failed"
-                if job.state == "failed":
+                state = "cancelled" if self._should_stop(job.id) else "failed"
+                if state == "failed":
                     job.error = f"{error}"
                     (self.store.folder(job.id) / "error.log").write_text(traceback.format_exc())
+                job.state = state
             finally:
                 job.finished = time.time()
                 with self._lock:
