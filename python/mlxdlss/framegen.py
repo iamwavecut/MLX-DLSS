@@ -54,6 +54,17 @@ def _up2(x: torch.Tensor) -> torch.Tensor:
     return F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
 
 
+def _border_sample(image: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    try:
+        return F.grid_sample(image, grid, mode="bilinear", padding_mode="border", align_corners=True)
+    except RuntimeError as error:
+        # PyTorch 2.7 MPS only supports zero padding. With aligned corners,
+        # clamping normalized coordinates places the sample on the last pixel.
+        if image.device.type != "mps" or "Unsupported Border padding mode" not in str(error):
+            raise
+        return F.grid_sample(image, grid.clamp(-1, 1), mode="bilinear", padding_mode="zeros", align_corners=True)
+
+
 def _warp(img: torch.Tensor, fx: torch.Tensor, fy: torch.Tensor) -> torch.Tensor:
     """Backward bilinear warp of img [N,C,H,W] by absolute pixel offsets fx, fy [N,H,W] (border clamped)."""
     n, _, h, w = img.shape
@@ -65,7 +76,7 @@ def _warp(img: torch.Tensor, fx: torch.Tensor, fy: torch.Tensor) -> torch.Tensor
     gx = (xs[None] + fx) * (2.0 / max(w - 1, 1)) - 1.0
     gy = (ys[None] + fy) * (2.0 / max(h - 1, 1)) - 1.0
     grid = torch.stack([gx, gy], -1)
-    return F.grid_sample(img, grid, mode="bilinear", padding_mode="border", align_corners=True)
+    return _border_sample(img, grid)
 
 
 def box2(x: torch.Tensor) -> torch.Tensor:
@@ -106,7 +117,8 @@ class _Block:
                 skip, x = x, y
             else:
                 x = y + skip
-        heads = [_act(_conv(_up2(x), w, b)) for w, b in self.heads]
+        trunk = _up2(x)
+        heads = [_act(_conv(trunk, w, b)) for w, b in self.heads]
         spans = [(0, 4), (4, 5), (5, 8)]
         outs = [_conv(_up2(heads[i]), self.out_w[lo:hi], self.out_b[lo:hi]) for i, (lo, hi) in enumerate(spans)]
         return outs[0], outs[1], outs[2]  # flow (4), mask (1), residual (3)
@@ -194,7 +206,7 @@ class FrameGenerator:
         gx = u * (2.0 / max(wc - 1, 1)) - 1.0
         gy = v * (2.0 / max(hc - 1, 1)) - 1.0
         grid = torch.stack([gx, gy], -1)[None].expand(n, -1, -1, -1)
-        up = F.grid_sample(coarse, grid, mode="bilinear", padding_mode="border", align_corners=True)
+        up = _border_sample(coarse, grid)
         m = up[:, 4:5]
         wa = _warp(a_full, 2 * up[:, 0], 2 * up[:, 1])
         wb = _warp(b_full, 2 * up[:, 2], 2 * up[:, 3])

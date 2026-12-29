@@ -182,6 +182,11 @@ public final class FrameGenerator {
   }
 
   private func run(_ block: Block, _ input: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+    let out = runPacked(block, input)
+    return (out[0..., 0..., 0..., 0..<4], out[0..., 0..., 0..., 4..<5], out[0..., 0..., 0..., 5..<8])
+  }
+
+  private func runPacked(_ block: Block, _ input: MLXArray) -> MLXArray {
     let clock = ContinuousClock()
     var mark = clock.now
     func lap(_ name: String, _ x: MLXArray) {
@@ -215,7 +220,7 @@ public final class FrameGenerator {
       let out = FrameGenerationFusedConv.apply(fuseUpsample ? heads : Self.upsample2(heads), fusedOut,
         activation: false, upsample: fuseUpsample)
       lap("out", out)
-      return (out[0..., 0..., 0..., 0..<4], out[0..., 0..., 0..., 4..<5], out[0..., 0..., 0..., 5..<8])
+      return out
     }
     for (i, (w, b)) in block.stem.enumerated() {
       x = Self.meanPool2(Self.act(Self.conv(Self.padChannels(x, to: w.dim(3)), w, b)))
@@ -241,7 +246,7 @@ public final class FrameGenerator {
       let b = block.outBias[span.0..<span.1]
       return Self.conv(Self.upsample2(heads[i]), w, b)
     }
-    return (outs[0], outs[1], outs[2])
+    return concatenated(outs, axis: 3)
   }
 
   // MARK: - Metal kernels (all batch-aware: sample n = index / (pixels per sample))
@@ -622,15 +627,31 @@ public final class FrameGenerator {
   /// The float16 graph with the block inputs assembled by single kernels.
   private func synthesizeFused(_ aFull: MLXArray, _ bFull: MLXArray, phases: MLXArray) -> MLXArray {
     let input0 = Self.block0Input(aFull, bFull, phases: phases)             // [N,hp,wp,16]
-    let (f0c, m0c, r0c) = run(block0, input0)                               // coarse [N,hp/2,wp/2,·]
-    let coarse = concatenated([f0c, m0c, r0c], axis: 3)                     // [.., 8]
-    let input1 = Self.block1Input(input0, coarse: coarse, phases: phases)   // [N,hp,wp,24]
-    let (f1, m1, r1) = run(block1, input1)
-    let up = Self.upsample2(coarse)
-    let flow: MLXArray = up[0..., 0..., 0..., 0..<4] * 2 + f1
-    let rest: MLXArray = up[0..., 0..., 0..., 4..<8] + concatenated([m1, r1], axis: 3)
-    return concatenated([flow, rest], axis: 3)
+    let coarse = runPacked(block0, input0)
+    let input1 = Self.block1Input(input0, coarse: coarse, phases: phases)
+    return Self.refine(input1, residual: runPacked(block1, input1))
   }
+
+  /// Block 1 already received the interpolated coarse prediction. Its channel
+  /// layout inserts one zero between the mask and RGB, then the phase at 17.
+  static func refine(_ input: MLXArray, residual: MLXArray) -> MLXArray {
+    let count = residual.size / 8
+    return refineKernel([contiguous(input), contiguous(residual)],
+      grid: (count, 1, 1), threadGroup: (min(count, 256), 1, 1),
+      outputShapes: [residual.shape], outputDTypes: [.float16])[0]
+  }
+
+  private static let refineKernel = MLXFast.metalKernel(
+    name: "mlxdlss_fg_refine", inputNames: ["input", "residual"], outputNames: ["out"],
+    source: #"""
+      const uint i = thread_position_in_grid.x;
+      const device half* up = input + i * 24 + 8;
+      const device half* delta = residual + i * 8;
+      device half* dst = out + i * 8;
+      for (uint c = 0; c < 4; ++c) { dst[c] = up[c] * 2.0h + delta[c]; }
+      dst[4] = up[4] + delta[4];
+      for (uint c = 5; c < 8; ++c) { dst[c] = up[c+1] + delta[c]; }
+      """#, header: "#pragma clang fp contract(off)\n")
 
   /// Diagnostics: the graph up to a stage (0 candidates, 1 block0, 2 warps, 3 block1), eager.
   public func synthesizeUpTo(_ stage: Int, _ aFull: MLXArray, _ bFull: MLXArray, phase: Float) -> MLXArray {

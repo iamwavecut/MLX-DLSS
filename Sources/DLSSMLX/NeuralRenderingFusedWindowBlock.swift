@@ -188,6 +188,8 @@ enum NeuralRenderingFusedWindowBlock {
       // xor reduction over those lanes (lane bit 3, then bit 0). The lanes swap
       // their partial sums through the simdgroup's own value rows, which part 2
       // overwrites only afterwards; shuffles cost more than these stores.
+      // Specialize the three projections so only K and V touch shared memory.
+      _Pragma("clang loop unroll(full)")
       for (uint part = 0; part < 3; ++part) {
         _Pragma("clang loop unroll(full)")
         for (uint rr = 0; rr < rowsPerSimdgroup; ++rr) {
@@ -247,7 +249,8 @@ enum NeuralRenderingFusedWindowBlock {
               if (part == 0) {
                 qt[rr][o] = result[o];
               } else {
-                simdgroup_store(result[o], destination + o * 8, 32, ulong2(0), false);
+                // Store each key tile transposed once for all eight query rows.
+                simdgroup_store(result[o], destination + o * 8, 32, ulong2(0), true);
               }
             }
           } else {
@@ -282,7 +285,7 @@ enum NeuralRenderingFusedWindowBlock {
           _Pragma("clang loop unroll(full)")
           for (uint k = 0; k < 4; ++k) {
             simdgroup_matrix<half, 8, 8> right;
-            simdgroup_load(right, K + j * 8 * 32 + k * 8, 32, ulong2(0), true);
+            simdgroup_load(right, K + j * 8 * 32 + k * 8, 32, ulong2(0), false);
             simdgroup_multiply_accumulate(acc, qt[rr][k], right, acc);
           }
           half2 score = half2(half(acc.thread_elements()[0]), half(acc.thread_elements()[1]))
