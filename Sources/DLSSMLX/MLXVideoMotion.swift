@@ -66,7 +66,10 @@ public final class MLXVideoMotion: @unchecked Sendable {
   /// one optical-flow estimate. Vectors are normalized UV offsets, so only their sampling
   /// grid changes; confidence keeps nearest sampling, as in the temporal backend. The
   /// scene-cut statistics are carried over unchanged.
-  public func resampled(width: Int, height: Int) -> MLXVideoMotion {
+  public func resampled(width: Int, height: Int) throws -> MLXVideoMotion {
+    guard width > 0, height > 0, width <= Int(Int32.max) / height / 2 else {
+      throw MLXMediaError("Invalid motion dimensions")
+    }
     if vectors.dim(2) == width && vectors.dim(1) == height { return self }
     let v = Self.resize(vectors, width: width, height: height, nearest: false)
     let c = Self.resize(confidence, width: width, height: height, nearest: true)
