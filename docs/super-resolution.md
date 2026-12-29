@@ -1,8 +1,8 @@
 # Super resolution
 
-**DLSS SR 2× for video and RTX VSR 2× for images are available in the native app,
-web, CLI and Swift API.** Both are experimental and checked against their own
-NVIDIA library with matching inputs and state.
+The native app, CLI and Swift API support **DLSS SR 2×** for video and
+**RTX VSR 2×** for images and video. The web UI offers DLSS SR for video
+and RTX VSR for images. Both upscalers are experimental.
 
 NVIDIA's [browser setting](https://www.nvidia.com/content/Control-Panel-Help/vLatest/en-us/mergedProjects/Display/Reference_Adjust_Video_Image_Settings.htm)
 upscales video playback. The VFX SDK also accepts individual image frames,
@@ -26,10 +26,13 @@ mlxdlss-weights extract-vsr libnvidia-ngx-vsr.so.1.8.2 weights/vsr.safetensors
 The converter checks the exact source SHA-256 and preserves existing output.
 Other library builds, quality modes and scale factors are unsupported.
 
-In the app, choose the weights under **Super Resolution** and enable **Upscale
-2×**. Live preview uses the same model. VSR can run alone or after NR and FG;
-timestamps, audio and frame-generation cadence are preserved. Swift callers
-set `MediaProcessingOptions.superResolutionWeights`, or use
+In the app, select the weights in **Settings → Models**.
+Enable **Super Resolution** in the inspector. For video, choose **RTX VSR**.
+Images use VSR automatically. Live preview uses the same model.
+
+VSR can run alone or after NR and FG. It preserves timestamps, audio and
+frame-generation cadence. Swift callers set
+`MediaProcessingOptions.superResolutionWeights` or use
 `VideoSuperResolver.upscale` for `[N,H,W,3]` tensors.
 
 In the web app on macOS 26+, add RTX VSR weights in **Settings**, select Auto
@@ -67,7 +70,7 @@ history. Swift/Metal runs every stage without Python at runtime.
 .build/release/mlxdlss process-video in.mp4 --output out.mp4 --sr-model weights/dlss-sr.srmodel
 ```
 
-In the app, enable **Upscale 2×** and choose **DLSS SR · Temporal**. In the web
+In the app, enable **Super Resolution** and choose **DLSS SR**. In the web
 app, set the DLSS SR model in Settings and enable **Upscale 2×** on Video.
 Use MP4/MOV/M4V and Auto or Metal. SR runs after NR/FG; motion, scene resets,
 timestamps and audio use the native video pipeline. Temporal is on by default;
