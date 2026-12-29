@@ -113,13 +113,15 @@ public final class DLSSSuperResolver {
       prepared[name] = half
     }
     weights = prepared
+    let specialize = optimized && ProcessInfo.processInfo.environment["MLXDLSS_SR_BINDINGS"] != "0"
+    let body = specialize ? Self.specializeBindings(sections[1]) : sections[1]
     postprocess = MLXFast.metalKernel(
-      name: "mlxdlss_sr_reconstruct_v1",
+      name: specialize ? "mlxdlss_sr_reconstruct_bound_v1" : "mlxdlss_sr_reconstruct_v1",
       inputNames: [
         "net", "params", "filter", "color", "previousColor", "previousLuma", "motion", "depth",
         "dims",
       ],
-      outputNames: ["rgb", "history", "luma", "hidden"], source: sections[1], header: sections[0])
+      outputNames: ["rgb", "history", "luma", "hidden"], source: body, header: sections[0])
   }
 
   public func reset() {
@@ -234,6 +236,25 @@ public final class DLSSSuperResolver {
     }
   }
 
+  private static let bindings: [Int: UInt64] = [
+    200: 1, 224: 2, 232: 3, 240: 4, 248: 5, 288: 7, 296: 8, 304: 9, 312: 6,
+  ]
+
+  /// Only valid for the digest checked above. A constant resource selector lets
+  /// Metal eliminate the switch and unused sampling paths at each call site.
+  /// The pinned conversion reads these slots through a pointer 40 bytes into
+  /// the parameter block, except the direct load at 304. Leave other loads
+  /// (including the two network buffer addresses) unchanged.
+  static func specializeBindings(_ source: String) -> String {
+    let load = #/ulong\(\*\(\(const device ulong\*\)\(params\+\(\(rd[0-9]+\+\(([0-9]+)\)\)\+0\)-65536ul\)\)\)/#
+    return source.replacing(load) { match in
+      guard let offset = Int(match.1), let handle = bindings[offset == 304 ? offset : offset + 40] else {
+        return String(match.0)
+      }
+      return "\(handle)ul"
+    }
+  }
+
   static func parameters(_ geometry: [Int], reset: Bool) -> [UInt8] {
     let w = geometry[0]
     let h = geometry[1]
@@ -279,9 +300,7 @@ public final class DLSSSuperResolver {
     for (offset, value) in [(184, Float(0.04)), (186, 1 / 0.96), (188, 8), (190, -32), (192, -32)] {
       put(offset, Float16(value).bitPattern)
     }
-    for (offset, handle) in [
-      (200, 1), (224, 2), (232, 3), (240, 4), (248, 5), (288, 7), (296, 8), (304, 9), (312, 6),
-    ] { put(offset, UInt64(handle)) }
+    for (offset, handle) in Self.bindings { put(offset, handle) }
     put(272, UInt64(1) << 32)
     put(280, UInt64(2) << 32)
     return bytes

@@ -43,6 +43,7 @@ public final class FrameGenerator {
     var fusedResidual: [FrameGenerationFusedConv.Layer] = []
     var fusedHeads: FrameGenerationFusedConv.Layer? = nil
     var fusedOut: FrameGenerationFusedConv.Layer? = nil
+    var motion: (heads: FrameGenerationFusedConv.Layer, out: FrameGenerationFusedConv.Layer)?
   }
 
   public let precision: Precision
@@ -57,6 +58,11 @@ public final class FrameGenerator {
   nonisolated(unsafe) static var fusedInputsEnabled: Bool = ProcessInfo.processInfo.environment["MLXDLSS_FG_FUSED_INPUTS"] != "0"
   private lazy var compiledSynthesize: ([MLXArray]) -> [MLXArray] = compile(inputs: [], shapeless: false) { [self] inputs in
     [self.synthesizeGraph(inputs[0], inputs[1], phases: inputs[2])]
+  }
+
+  private static let motionOnly = ProcessInfo.processInfo.environment["MLXDLSS_FG_MOTION_ONLY"] != "0"
+  private lazy var compiledMotion: ([MLXArray]) -> [MLXArray] = compile(inputs: [], shapeless: false) { [unowned self] inputs in
+    [self.synthesizeFused(inputs[0], inputs[1], phases: inputs[2], motionOnly: true)]
   }
 
   /// Tensor names the dense weight file must contain.
@@ -120,7 +126,19 @@ public final class FrameGenerator {
           let part = ow[span.0..<span.1].asType(.float32)   // [n, ch, 3, 3]
           return padded(part, widths: [[0, 0], [i * ch, (2 - i) * ch], [0, 0], [0, 0]])
         }
-        block.fusedOut = FrameGenerationFusedConv.Layer(weight: concatenated(rows, axis: 0), bias: ob)
+        let projection = concatenated(rows, axis: 0)
+        block.fusedOut = FrameGenerationFusedConv.Layer(weight: projection, bias: ob)
+        // Composition only samples flow and mask. Block 0 still needs RGB for
+        // the next block. Keep the eight-lane stride for the refinement kernel.
+        if prefix == "block1", Self.motionOnly {
+          let pair = heads.prefix(2)
+          block.motion = (
+            FrameGenerationFusedConv.Layer(
+              weight: concatenated(pair.map { $0.0.asType(.float32) }, axis: 0),
+              bias: concatenated(pair.map { $0.1.asType(.float32) }, axis: 0)),
+            FrameGenerationFusedConv.Layer(weight: projection[0..., 0..<(2 * ch), 0..., 0...], bias: ob)
+          )
+        }
       }
       return block
     }
@@ -186,7 +204,7 @@ public final class FrameGenerator {
     return (out[0..., 0..., 0..., 0..<4], out[0..., 0..., 0..., 4..<5], out[0..., 0..., 0..., 5..<8])
   }
 
-  private func runPacked(_ block: Block, _ input: MLXArray) -> MLXArray {
+  private func runPacked(_ block: Block, _ input: MLXArray, motionOnly: Bool = false) -> MLXArray {
     let clock = ContinuousClock()
     var mark = clock.now
     func lap(_ name: String, _ x: MLXArray) {
@@ -198,7 +216,9 @@ public final class FrameGenerator {
       mark = clock.now
     }
     var x = input
-    if FrameGenerationFusedConv.enabled, let fusedHeads = block.fusedHeads, let fusedOut = block.fusedOut, x.dtype == .float16 {
+    let motion = motionOnly ? block.motion : nil
+    if FrameGenerationFusedConv.enabled, let fusedHeads = motion?.heads ?? block.fusedHeads,
+      let fusedOut = motion?.out ?? block.fusedOut, x.dtype == .float16 {
       for (i, layer) in block.fusedStem.enumerated() {
         x = FrameGenerationFusedConv.apply(Self.padChannels(x, to: layer.cin), layer, activation: true, pool: true)
         lap("stem\(i)", x)
@@ -218,7 +238,7 @@ public final class FrameGenerator {
       lap("heads", heads)
       let fuseUpsample = FrameGenerationFusedConv.fusedUpsampleEnabled
       let out = FrameGenerationFusedConv.apply(fuseUpsample ? heads : Self.upsample2(heads), fusedOut,
-        activation: false, upsample: fuseUpsample)
+        activation: false, upsample: fuseUpsample, motionOnly: motion != nil)
       lap("out", out)
       return out
     }
@@ -625,11 +645,11 @@ public final class FrameGenerator {
   }
 
   /// The float16 graph with the block inputs assembled by single kernels.
-  private func synthesizeFused(_ aFull: MLXArray, _ bFull: MLXArray, phases: MLXArray) -> MLXArray {
+  private func synthesizeFused(_ aFull: MLXArray, _ bFull: MLXArray, phases: MLXArray, motionOnly: Bool = false) -> MLXArray {
     let input0 = Self.block0Input(aFull, bFull, phases: phases)             // [N,hp,wp,16]
     let coarse = runPacked(block0, input0)
     let input1 = Self.block1Input(input0, coarse: coarse, phases: phases)
-    return Self.refine(input1, residual: runPacked(block1, input1))
+    return Self.refine(input1, residual: runPacked(block1, input1, motionOnly: motionOnly))
   }
 
   /// Block 1 already received the interpolated coarse prediction. Its channel
@@ -699,6 +719,15 @@ public final class FrameGenerator {
     return out
   }
 
+  /// Only the first five channels are defined. Use synthesize for full exports.
+  func motionPrediction(_ a: MLXArray, _ b: MLXArray, phases: MLXArray) -> MLXArray {
+    guard block1.motion != nil, Self.fusedInputsEnabled, FrameGenerationFusedConv.enabled else {
+      return synthesize(a, b, phases: phases)
+    }
+    if Self.compileEnabled { return compiledMotion([a, b, phases])[0] }
+    return synthesizeFused(a, b, phases: phases, motionOnly: true)
+  }
+
   /// Internal device composition can append output packing before the evaluation boundary.
   func interpolationGraph(_ a: MLXArray, _ b: MLXArray, phases: [Float]) throws -> MLXArray {
     try check(a, b)
@@ -709,7 +738,7 @@ public final class FrameGenerator {
       bb = broadcast(b, to: [phases.count, b.dim(1), b.dim(2), 3])
     }
     guard aa.dim(0) == phases.count else { throw Error(description: "\(phases.count) phases for \(aa.dim(0)) frame pairs") }
-    let export = synthesize(aa, bb, phases: MLXArray(phases))
+    let export = motionPrediction(aa, bb, phases: MLXArray(phases))
     return Self.compose(aa.asType(.float32), bb.asType(.float32), coarse: export, sigmoidMask: true)
   }
 

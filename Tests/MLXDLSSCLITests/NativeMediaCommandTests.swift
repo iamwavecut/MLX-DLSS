@@ -3,6 +3,22 @@ import XCTest
 @testable import mlxdlss
 
 final class NativeMediaCommandTests: XCTestCase {
+  func testUpscaleOriginalsOnlyRequiresCompatibleVideoEffects() throws {
+    let source = ["input.mov", "--output", "result.mov"]
+    let fg = ["--framegen-weights", "fg.safetensors"]
+    let fast = ["--upscale-originals-only", "on"]
+    XCTAssertThrowsError(try ProcessMediaCommand.parse(arguments: source + fg + fast, video: true))
+    for key in ["--vsr-weights", "--sr-model"] {
+      let args = source + [key, "weights"]
+      XCTAssertThrowsError(try ProcessMediaCommand.parse(arguments: args + fast, video: true))
+      let pair = args + fg
+      XCTAssertFalse(try ProcessMediaCommand.parse(arguments: pair, video: true).options.upscaleOriginalsOnly)
+      XCTAssertTrue(try ProcessMediaCommand.parse(arguments: pair + fast, video: true).options.upscaleOriginalsOnly)
+      XCTAssertThrowsError(try ProcessMediaCommand.parse(arguments: pair + fast + ["--order", "fg-nr"], video: true))
+    }
+    XCTAssertThrowsError(try ProcessMediaCommand.parse(arguments: source + ["--vsr-weights", "vsr"] + fast, video: false))
+  }
+
   func testDLSSSuperResolutionIsVideoOnlyAndExclusive() throws {
     let base = ["input.mp4", "--sr-model", "model.srmodel", "--output", "result.mp4"]
     let parsed = try ProcessMediaCommand.parse(arguments: base, video: true)

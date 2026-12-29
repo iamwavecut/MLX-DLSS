@@ -37,7 +37,7 @@ enum ProcessMediaCommand {
     let common = ["--output", "--model", "--profile", "--precision", "--intensity",
       "--processing-scale", "--detail-strength", "--colour-strength", "--detail-radius", "--vsr-weights"]
     let videoOptions = ["--framegen-weights", "--sr-model", "--order", "--factor", "--temporal", "--motion",
-      "--scene-cut-threshold", "--slow-motion", "--audio", "--codec", "--bitrate", "--start-frame", "--frames"]
+      "--scene-cut-threshold", "--upscale-originals-only", "--slow-motion", "--audio", "--codec", "--bitrate", "--start-frame", "--frames"]
     let known = common + (video ? videoOptions : [])
     var values: [String: String] = [:]
     var index = 1
@@ -76,6 +76,7 @@ enum ProcessMediaCommand {
     }
     options.profile = try choice("--profile", video ? .standard : .natural)
     options.precision = try choice("--precision", .float16)
+    options.upscaleOriginalsOnly = try boolean("--upscale-originals-only", false)
     options.order = try choice("--order", .renderingThenGeneration)
     options.motion = try choice("--motion", .automatic)
     options.codec = try choice("--codec", .h264)

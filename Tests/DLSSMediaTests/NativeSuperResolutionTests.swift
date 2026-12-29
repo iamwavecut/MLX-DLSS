@@ -51,6 +51,42 @@ final class NativeSuperResolutionTests: XCTestCase, @unchecked Sendable {
     } catch { XCTAssertTrue(error.localizedDescription.contains("requires video")) }
   }
 
+  func testUpscaleOriginalsWithTemporalSRAndAutomaticMotion() async throws {
+    guard #available(macOS 26.0, *) else { throw XCTSkip("Native video requires macOS 26") }
+    let env = ProcessInfo.processInfo.environment
+    guard let sr = env["MLXDLSS_SR_MODEL"], let fg = env["MLXDLSS_FG_WEIGHTS"] else {
+      throw XCTSkip("Set MLXDLSS_SR_MODEL and MLXDLSS_FG_WEIGHTS to test joint temporal upscaling")
+    }
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let input = directory.appendingPathComponent("input.mp4")
+    let writer = try NativeVideoWriter(url: input, width: 96, height: 64, frameRate: 10,
+      options: MediaProcessingOptions(), hasAudio: false)
+    for i in 0..<4 {
+      try await writer.append(NativeOpticalFlowTests.texture(width: 96, height: 64, dx: i, dy: 0),
+        at: CMTime(value: Int64(i), timescale: 10))
+    }
+    try await writer.finish(at: CMTime(value: 4, timescale: 10))
+    var options = MediaProcessingOptions(frameGenerationWeights: URL(fileURLWithPath: fg),
+      dlssSuperResolutionModel: URL(fileURLWithPath: sr))
+    options.frameGenerationFactor = 3
+    options.upscaleOriginalsOnly = true
+    let output = directory.appendingPathComponent("output.mp4")
+    let result = try await NativeMediaProcessor().processVideo(input: input, output: output, options: options)
+    XCTAssertEqual(result.inputFrames, 4)
+    XCTAssertEqual(result.outputFrames, 10)
+    XCTAssertTrue(["videotoolbox", "vision"].contains(result.motionBackend))
+    let reader = try await NativeVideoReader(url: output, options: MediaProcessingOptions())
+    var count = 0
+    while let frame = try await reader.next() {
+      XCTAssertEqual(frame.rgb.width, 192)
+      XCTAssertEqual(frame.rgb.height, 128)
+      XCTAssertEqual(frame.time.seconds, Double(count) / 30, accuracy: 1e-5)
+      count += 1
+    }
+    XCTAssertEqual(count, 10)
+  }
+
   func testImagePreviewExportAndWeightChanges() async throws {
     guard #available(macOS 26.0, *) else { throw XCTSkip("Native preview requires macOS 26") }
     let directory = try temporaryDirectory()

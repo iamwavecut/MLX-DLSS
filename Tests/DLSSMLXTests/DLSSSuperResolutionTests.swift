@@ -73,6 +73,18 @@ final class DLSSSuperResolutionTests: XCTestCase {
     }
   }
 
+  func testReconstructionSpecializesOnlyFixedResourceBindings() {
+    func load(_ offset: Int) -> String {
+      "ulong(*((const device ulong*)(params+((rd7+(\(offset)))+0)-65536ul)))"
+    }
+    let offsets = [160, 184, 192, 200, 208, 248, 256, 272, 304]
+    let input = offsets.map(load).joined(separator: ",")
+    XCTAssertEqual(DLSSSuperResolver.specializeBindings(input), "1ul,2ul,3ul,4ul,5ul,7ul,8ul,6ul,9ul")
+    for offset in [232, 240, 280] {
+      XCTAssertEqual(DLSSSuperResolver.specializeBindings(load(offset)), load(offset))
+    }
+  }
+
   func testGeometryAndWindowCycle() {
     XCTAssertEqual(
       DLSSSuperResolver.geometry(width: 97, height: 65), [97, 65, 194, 130, 256, 256, 208, 144])

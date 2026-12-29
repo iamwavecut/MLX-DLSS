@@ -157,7 +157,15 @@ frames; VSR retains the reference model's RGB8 quantization.
 
 For temporal video upscaling, set `options.dlssSuperResolutionModel` to a
 prepared `.srmodel` instead. DLSS SR uses motion and recurrent history and
-runs after NR/FG. Choose one upscaler per job.
+runs after NR/FG by default. Choose one upscaler per job.
+
+For native video export, `options.upscaleOriginalsOnly = true` estimates
+motion on the rendered input pair. Each source passes through SR or VSR once.
+The generator warps the larger pair using low-resolution motion and masks
+for each phase. Interpolated frames can differ at edges and occlusions.
+With temporal SR the original frames can change too. This option requires
+frame generation, the default `nr-fg` order and one upscaler. It defaults to
+`false`.
 
 `NativeMediaPreview.render(MediaPreviewRequest(input:isVideo:time:options:))`
 returns original/processed `CGImage`s, the actual selected timestamp and timing.
@@ -185,6 +193,7 @@ The native `process-video` command exposes these options in addition to the
 | `--start-frame N`, `--frames N` | Select an input range |
 | `--codec h264\|hevc\|prores`, `--bitrate BPS` | Encoder; ProRes requires MOV |
 | `--factor 2`, `--order nr-fg\|fg-nr`, `--slow-motion on` | FG cadence/order; slow motion preserves audio pitch |
+| `--upscale-originals-only on` | Experimental. Requires FG, `nr-fg` and one 2× upscaler. Only source frames advance SR history. |
 | `--audio off` | Omit audio |
 | `--vsr-weights PATH` | RTX VSR 2× after NR and FG; also supported by `process-image` |
 | `--sr-model PATH` | Temporal DLSS SR 2× after NR and FG; video only |

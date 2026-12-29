@@ -108,6 +108,7 @@ public actor NativeMediaProcessor {
     var lastDuration = first.duration
     var previousSource: NativeDecodedFrame?
     var previousDisplay: MLXVideoFrame?
+    var previousUpscaled: MLXVideoFrame?
 
     func render(_ source: MLXVideoFrame, prepared: MLXVideoMotion?? = nil, scheduled: Bool = false,
                 isolation: isolated (any Actor)? = #isolation) async throws -> MLXVideoFrame {
@@ -134,17 +135,25 @@ public actor NativeMediaProcessor {
     // bookkeeping the sequential loop does per input frame.
     func emitRendered(_ frame: NativeDecodedFrame, _ display: MLXVideoFrame,
                       isolation: isolated (any Actor)? = #isolation) async throws {
+      let upscaled = options.upscaleOriginalsOnly ? try await upscale(display, index: inputFrames) : nil
       if let generator, let previousSource, let previousDisplay {
         let generationStarted = ContinuousClock.now
-        let intermediates = try await generator.interpolate(previousDisplay, display, factor: factor)
+        let intermediates: [MLXVideoFrame]
+        if let upscaled, let previousUpscaled {
+          intermediates = try await generator.interpolate(previousDisplay, display,
+            upscaledPrevious: previousUpscaled, upscaledCurrent: upscaled, factor: factor)
+        } else {
+          intermediates = try await generator.interpolate(previousDisplay, display, factor: factor)
+        }
         timing.generationSeconds += seconds(since: generationStarted)
         for (index, intermediate) in intermediates.enumerated() {
           let time = previousSource.time + CMTimeMultiplyByRatio(frame.time - previousSource.time,
             multiplier: Int32(index + 1), divisor: Int32(factor))
-          try await emit(intermediate, sourceTime: time)
+          try await emit(intermediate, sourceTime: time, upscaled: upscaled != nil)
         }
       }
-      try await emit(display, sourceTime: frame.time)
+      try await emit(upscaled ?? display, sourceTime: frame.time, upscaled: upscaled != nil)
+      previousUpscaled = upscaled
       previousDisplay = display
       inputFrames += 1
       lastDuration = frame.duration
@@ -153,12 +162,13 @@ public actor NativeMediaProcessor {
         estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: seconds(since: started)))
     }
 
-    func emit(_ frame: MLXVideoFrame, sourceTime: CMTime, isolation: isolated (any Actor)? = #isolation) async throws {
+    func upscale(_ frame: MLXVideoFrame, index: Int,
+                 isolation: isolated (any Actor)? = #isolation) async throws -> MLXVideoFrame {
       try Task.checkCancellation()
       var frame = frame
       if let dlss {
         let motionStarted = ContinuousClock.now
-        let motion = try await srFlow?.prepare(frame, index: outputFrames, sceneCutThreshold: options.sceneCutThreshold)
+        let motion = try await srFlow?.prepare(frame, index: index, sceneCutThreshold: options.sceneCutThreshold)
         if srFlow != nil { timing.motionSeconds += seconds(since: motionStarted) }
         if renderer == nil && motion?.reset == true { resets += 1 }
         let upscalingStarted = ContinuousClock.now
@@ -170,6 +180,13 @@ public actor NativeMediaProcessor {
         frame = try await upscaler.upscale(frame)
         timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + seconds(since: upscalingStarted)
       }
+      return frame
+    }
+
+    func emit(_ source: MLXVideoFrame, sourceTime: CMTime, upscaled: Bool = false,
+              isolation: isolated (any Actor)? = #isolation) async throws {
+      try Task.checkCancellation()
+      let frame = upscaled ? source : try await upscale(source, index: outputFrames)
       let time = CMTimeMultiply(sourceTime - first.time, multiplier: Int32(timeScale))
       let encodingStarted = ContinuousClock.now
       try await writer.append(frame, at: time)
@@ -236,26 +253,14 @@ public actor NativeMediaProcessor {
             }
           }
           try await emit(render(frame.rgb), sourceTime: frame.time)
+          inputFrames += 1
+          lastDuration = frame.duration
+          previousSource = frame
+          await progress(MediaProgress(inputFrames: inputFrames, outputFrames: outputFrames,
+            estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: seconds(since: started)))
         } else {
-          let display = try await render(frame.rgb)
-          if let generator, let previousSource, let previousDisplay {
-            let generationStarted = ContinuousClock.now
-            let intermediates = try await generator.interpolate(previousDisplay, display, factor: factor)
-            timing.generationSeconds += seconds(since: generationStarted)
-            for (index, intermediate) in intermediates.enumerated() {
-              let time = previousSource.time + CMTimeMultiplyByRatio(frame.time - previousSource.time,
-                multiplier: Int32(index + 1), divisor: Int32(factor))
-              try await emit(intermediate, sourceTime: time)
-            }
-          }
-          try await emit(display, sourceTime: frame.time)
-          previousDisplay = display
+          try await emitRendered(frame, render(frame.rgb))
         }
-        inputFrames += 1
-        lastDuration = frame.duration
-        previousSource = frame
-        await progress(MediaProgress(inputFrames: inputFrames, outputFrames: outputFrames,
-          estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: seconds(since: started)))
         let decodingStarted = ContinuousClock.now
         current = try await reader.next()
         timing.decodingSeconds += seconds(since: decodingStarted)
