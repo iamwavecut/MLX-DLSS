@@ -135,7 +135,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
     context: NeuralRenderFrameContext, processingScale: Float = 1, temporal: Bool = true,
     outputOptions: MLXVideoOutputOptions? = nil,
     featureControls: NeuralRenderingFeatureControls? = nil, intensity: Float? = nil,
-    evaluated: Bool = true
+    evaluated: Bool = true, engineGuides: MLXEngineGuides? = nil
   ) async throws -> MLXVideoFrame {
     guard !nativeFrameInFlight else { throw MLXMediaError("Submit native NR frames sequentially") }
     nativeFrameInFlight = true
@@ -160,7 +160,12 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
     if let motion, motion.vectors.shape != [1, frame.height, frame.width, 2] {
       throw MLXMediaError("Motion dimensions do not match the source frame")
     }
-    let vectors = motion.map { MLXVideoMotion.resize($0.vectors, width: width, height: height, nearest: false) }
+    if let engineGuides, motion != nil || engineGuides.width != frame.width || engineGuides.height != frame.height {
+      throw MLXMediaError("Use either source-sized engine guides or optical flow")
+    }
+    let vectors = (engineGuides?.vectors ?? motion?.vectors).map {
+      MLXVideoMotion.resize($0, width: width, height: height, nearest: false)
+    }
       ?? nativeGuides!.motion
     let confidence = motion.map { MLXVideoMotion.resize($0.confidence, width: width, height: height, nearest: true) }
     let frameContext = NeuralRenderFrameContext(streamID: context.streamID, frameIndex: context.frameIndex,
@@ -169,9 +174,11 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
       try TensorDescriptor(name: name, shape: [1, height, width, channels], dataType: .float32, layout: .nhwc)
     }
     let result = try await renderArrays(context: frameContext, color: color, motion: vectors,
-      depth: nativeGuides!.depth, controlMask: nil, historyConfidence: confidence,
+      depth: engineGuides.map { MLXVideoMotion.resize($0.depth, width: width, height: height, nearest: true) }
+        ?? nativeGuides!.depth, controlMask: nil, historyConfidence: confidence,
       descriptors: descriptors, evaluateOutput: false,
-      featureControls: featureControls, intensity: intensity)
+      featureControls: featureControls, intensity: intensity,
+      depthGuideMode: engineGuides == nil ? .observedZeroDescriptor : .closestDepth)
     if let stages = retainedStages {
       retainedFrame = RetainedFrame(stages: stages, source: frame.array, processingScale: processingScale,
         intensity: intensity ?? controlMaskIntensity)
@@ -275,7 +282,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
     depth depthArray: MLXArray, controlMask controlMaskArray: MLXArray?,
     historyConfidence confidenceArray: MLXArray?, descriptors: [TensorDescriptor],
     evaluateOutput: Bool, featureControls: NeuralRenderingFeatureControls? = nil,
-    intensity: Float? = nil
+    intensity: Float? = nil, depthGuideMode: NeuralRenderingDepthGuideMode = .observedZeroDescriptor
   ) async throws -> (output: MLXArray, nanoseconds: UInt64) {
     let featureControls = featureControls ?? self.featureControls
     let intensity = intensity ?? controlMaskIntensity
@@ -313,7 +320,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
             motionTransform: motionTransform,
             depth: depthArray,
             depthInverted: depthInverted,
-            depthGuideMode: .observedZeroDescriptor,
+            depthGuideMode: depthGuideMode,
             historyConfidence: confidenceArray,
             featureControls: featureControls,
             extension: indices
@@ -341,7 +348,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
           motionTransform: motionTransform,
           depth: depthArray,
           depthInverted: depthInverted,
-          depthGuideMode: .observedZeroDescriptor,
+          depthGuideMode: depthGuideMode,
           historyConfidence: confidenceArray,
           featureControls: featureControls
         )
@@ -385,7 +392,7 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
             motionTransform: motionTransform,
             depth: depthArray,
             depthInverted: depthInverted,
-            depthGuideMode: .observedZeroDescriptor,
+            depthGuideMode: depthGuideMode,
             historyConfidence: confidenceArray,
             featureControls: featureControls
           )

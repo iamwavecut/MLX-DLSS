@@ -78,6 +78,7 @@ trap 'rm -rf "$work"' EXIT
 for spec in "${configs[@]}"; do
   [[ "$spec" =~ ^[a-zA-Z0-9_-]+= ]] || { echo "Invalid benchmark label: $spec" >&2; exit 64; }
   mkdir "$work/${spec%%=*}" || { echo "Duplicate label: ${spec%%=*}" >&2; exit 64; }
+  [[ -n "${spec#*=}" ]] || continue
   IFS=';' read -r -a assignments <<<"${spec#*=}"
   for assignment in "${assignments[@]}"; do
     [[ "$assignment" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || exit 64

@@ -85,6 +85,10 @@ fi
 for destination in "${destinations[@]}"; do
   mkdir -p "$destination"
   cp "$metallib" "$destination/mlx.metallib"
+  # Xcode signs nested code on the next incremental build.
+  if [[ "$destination" == *.xctest/Contents/MacOS ]]; then
+    codesign --force --sign - "$destination/mlx.metallib"
+  fi
 done
 
 echo "$metallib"
