@@ -13,7 +13,7 @@ public final class MLXVideoMotion: @unchecked Sendable {
 
   public enum Units: Sendable { case sourcePixels, flowPixels, normalizedUV }
 
-  public init(current: MLXVideoFrame, previous: MLXVideoFrame,
+  public convenience init(current: MLXVideoFrame, previous: MLXVideoFrame,
               backward: MLXPixelBuffer, forward: MLXPixelBuffer,
               units: Units, sceneCutThreshold: Float = 0.3) throws {
     guard current.width == previous.width, current.height == previous.height,
@@ -34,11 +34,16 @@ public final class MLXVideoMotion: @unchecked Sendable {
       return Self.importFlow([storage, params], grid: (count, 1, 1), threadGroup: (256, 1, 1),
         outputShapes: [[1, current.height, current.width, 2]], outputDTypes: [.float32])[0]
     }
-    let rawVectors = try importFlow(backward)
+    try self.init(current: current, previous: previous, rawVectors: importFlow(backward),
+      reverse: importFlow(forward), sceneCutThreshold: sceneCutThreshold, rejectUnreliable: false)
+  }
+
+  init(current: MLXVideoFrame, previous: MLXVideoFrame, rawVectors: MLXArray, reverse: MLXArray,
+    sceneCutThreshold: Float, rejectUnreliable: Bool
+  ) {
     // Invalid estimates still reject history below, but cannot enter a texture
     // address calculation even when scene-cut detection is disabled.
-    vectors = which(isFinite(rawVectors), rawVectors, MLXArray(Float(0)))
-    let reverse = try importFlow(forward)
+    let safe = which(isFinite(rawVectors), rawVectors, MLXArray(Float(0)))
     let count = current.width * current.height
     let params = MLXArray([UInt32(current.width), UInt32(current.height), 0, 0, 0, 0, 0, 0])
     let quality = Self.assess([current.array, previous.array, rawVectors, reverse, params],
@@ -47,6 +52,7 @@ public final class MLXVideoMotion: @unchecked Sendable {
       outputDTypes: [.float32, .float32])
     confidence = Self.erode([quality[0], params], grid: (count, 1, 1), threadGroup: (256, 1, 1),
       outputShapes: [quality[0].shape], outputDTypes: [.float32])[0]
+    vectors = rejectUnreliable ? safe * confidence : safe
     let statistics = stacked([(confidence .> 0.5).asType(.float32).mean(), quality[1].mean()])
     eval(vectors, confidence, statistics)
     let values = statistics.asArray(Float.self)

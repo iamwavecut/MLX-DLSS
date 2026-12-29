@@ -129,6 +129,10 @@ For faster FG with 2× SR or VSR, try `--upscale-originals-only on` with
 upscaling and warps the upscaled originals. Check fast edges and fine text.
 Temporal SR also sees a different frame history. [Measurements](docs/performance.md#upscaling-originals-only).
 
+For temporal DLSS SR with FG, add `--reuse-fg-motion on` to that command
+to skip the separate flow pass. This experimental export mode can affect
+edge detail and scene cuts. See [settings and measurements](docs/performance.md#shared-frame-work).
+
 | Rendering control | Default | Effect |
 | --- | --- | --- |
 | `--profile` | `natural` for images, `standard` for video | `standard`, `natural`, `cinematic`, `neutral` |

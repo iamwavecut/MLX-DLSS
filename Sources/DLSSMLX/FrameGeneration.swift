@@ -56,7 +56,7 @@ public final class FrameGenerator {
   nonisolated(unsafe) static var profileEnabled: Bool = ProcessInfo.processInfo.environment["MLXDLSS_FG_PROFILE"] == "1"
   /// `MLXDLSS_FG_FUSED_INPUTS=0` assembles the block inputs with MLX operations (diagnostics).
   nonisolated(unsafe) static var fusedInputsEnabled: Bool = ProcessInfo.processInfo.environment["MLXDLSS_FG_FUSED_INPUTS"] != "0"
-  private lazy var compiledSynthesize: ([MLXArray]) -> [MLXArray] = compile(inputs: [], shapeless: false) { [self] inputs in
+  private lazy var compiledSynthesize: ([MLXArray]) -> [MLXArray] = compile(inputs: [], shapeless: false) { [unowned self] inputs in
     [self.synthesizeGraph(inputs[0], inputs[1], phases: inputs[2])]
   }
 
@@ -204,7 +204,9 @@ public final class FrameGenerator {
     return (out[0..., 0..., 0..., 0..<4], out[0..., 0..., 0..., 4..<5], out[0..., 0..., 0..., 5..<8])
   }
 
-  private func runPacked(_ block: Block, _ input: MLXArray, motionOnly: Bool = false) -> MLXArray {
+  private func runPacked(_ block: Block, _ input: MLXArray, motionOnly: Bool = false,
+    phaseLanes: Int = 0
+  ) -> MLXArray {
     let clock = ContinuousClock()
     var mark = clock.now
     func lap(_ name: String, _ x: MLXArray) {
@@ -220,7 +222,11 @@ public final class FrameGenerator {
     if FrameGenerationFusedConv.enabled, let fusedHeads = motion?.heads ?? block.fusedHeads,
       let fusedOut = motion?.out ?? block.fusedOut, x.dtype == .float16 {
       for (i, layer) in block.fusedStem.enumerated() {
-        x = FrameGenerationFusedConv.apply(Self.padChannels(x, to: layer.cin), layer, activation: true, pool: true)
+        if i == 0 && phaseLanes != 0 {
+          x = FrameGenerationPhaseStem.apply(x, layer, lanes: phaseLanes)
+        } else {
+          x = FrameGenerationFusedConv.apply(Self.padChannels(x, to: layer.cin), layer, activation: true, pool: true)
+        }
         lap("stem\(i)", x)
       }
       var skip = x
@@ -323,12 +329,11 @@ public final class FrameGenerator {
       const int hp = int(params[2]);
       const int wp = int(params[3]);
       const uint batch = params[4];
-      if (index >= uint(hp * wp) * batch) { return; }
-      const uint n = index / uint(hp * wp);
+      if (index >= uint(hp * wp) * (sharedPair ? 1u : batch)) { return; }
+      const uint n = sharedPair ? 0u : index / uint(hp * wp);
       const uint p = index % uint(hp * wp);
       const int y = int(p) / wp;
       const int x = int(p) % wp;
-      const float phaseValue = float(phase[n]);
       const device float* fa = a + n * uint(H * W * 3);
       const device float* fb = b + n * uint(H * W * 3);
       const int h2 = H / 2, w2 = W / 2;
@@ -352,22 +357,28 @@ public final class FrameGenerator {
           err += k[dy + 1] * k[dx + 1] * d;
         }
       }
-      device half* o = out + index * 16;
-      o[0] = ra[0]; o[1] = ra[1]; o[2] = ra[2]; o[3] = err;
-      o[4] = rb[0]; o[5] = rb[1]; o[6] = rb[2]; o[7] = err;
-      o[8] = 0.0h; o[9] = phaseValue;
-      for (int c = 10; c < 16; ++c) { o[c] = 0.0h; }
+      // For a single input pair only channel 9 varies between phases.
+      for (uint j = n; j < (sharedPair ? batch : n + 1); ++j) {
+        device half* o = out + (j * uint(hp * wp) + p) * 16;
+        o[0] = ra[0]; o[1] = ra[1]; o[2] = ra[2]; o[3] = err;
+        o[4] = rb[0]; o[5] = rb[1]; o[6] = rb[2]; o[7] = err;
+        o[8] = 0.0h; o[9] = phase[j];
+        for (int c = 10; c < 16; ++c) { o[c] = 0.0h; }
+      }
       """#
   )
 
   /// `[N,hp,wp,16]` block0 input from full-res float32 frames `[N,H,W,3]` and `phases` `[N]`.
   static func block0Input(_ a: MLXArray, _ b: MLXArray, phases: MLXArray) -> MLXArray {
-    let (n, h, w) = (a.dim(0), a.dim(1), a.dim(2))
+    let (n, h, w) = (phases.size, a.dim(1), a.dim(2))
+    precondition(a.shape == b.shape && (a.dim(0) == 1 || a.dim(0) == n))
+    let shared = a.dim(0) == 1 && n > 1
     let hp = (h / 2 + 15) / 16 * 16, wp = (w / 2 + 15) / 16 * 16
     let params = MLXArray([UInt32(h), UInt32(w), UInt32(hp), UInt32(wp), UInt32(n)])
-    let count = n * hp * wp
+    let count = (shared ? 1 : n) * hp * wp
     return block0InputKernel(
       [contiguous(a.asType(.float32)), contiguous(b.asType(.float32)), contiguous(phases.asType(.float32).reshaped([n])), params],
+      template: [("sharedPair", shared)],
       grid: (count, 1, 1), threadGroup: (min(count, 256), 1, 1),
       outputShapes: [[n, hp, wp, 16]], outputDTypes: [.float16]
     )[0]
@@ -500,7 +511,7 @@ public final class FrameGenerator {
     inputNames: ["a", "b", "coarse", "params"],
     outputNames: ["out"],
     source: #"""
-      // One thread per output pixel: params = [height, width, coarseHeight, coarseWidth, scale(bits), channels, sigmoidMask, batch].
+      // One thread per output pixel: params = [height, width, coarseHeight, coarseWidth, scale(bits), channels, sigmoidMask, batch, sourceBatch].
       const uint index = thread_position_in_grid.x;
       const uint height = params[0];
       const uint width = params[1];
@@ -515,8 +526,9 @@ public final class FrameGenerator {
       const uint p = index % (height * width);
       const uint y = p / width;
       const uint x = p % width;
-      auto fa = a + n * height * width * 3;          // dtypes are template parameters
-      auto fb = b + n * height * width * 3;
+      const uint source = params[8] == 1 ? 0 : n;
+      auto fa = a + source * height * width * 3;          // dtypes are template parameters
+      auto fb = b + source * height * width * 3;
       auto co = coarse + n * uint(ch * cw * cc);
       const float u = min(float(x) / scale, float(cw - 1));
       const float v = min(float(y) / scale, float(ch - 1));
@@ -580,8 +592,9 @@ public final class FrameGenerator {
 
   /// `a`, `b` [N,H,W,3] frames; `coarse` [N,h,w,C] (flowA, flowB, mask[, ...]) -> [N,H,W,3] in the frames' dtype.
   public static func compose(_ a: MLXArray, _ b: MLXArray, coarse: MLXArray, scale: Float = 2, sigmoidMask: Bool = false) -> MLXArray {
-    let (n, h, w) = (a.dim(0), a.dim(1), a.dim(2))
-    let params = MLXArray([UInt32(h), UInt32(w), UInt32(coarse.dim(1)), UInt32(coarse.dim(2)), scale.bitPattern, UInt32(coarse.dim(3)), sigmoidMask ? 1 : 0, UInt32(n)])
+    let (n, h, w) = (coarse.dim(0), a.dim(1), a.dim(2))
+    precondition(a.shape == b.shape && (a.dim(0) == n || a.dim(0) == 1))
+    let params = MLXArray([UInt32(h), UInt32(w), UInt32(coarse.dim(1)), UInt32(coarse.dim(2)), scale.bitPattern, UInt32(coarse.dim(3)), sigmoidMask ? 1 : 0, UInt32(n), UInt32(a.dim(0))])
     let count = n * h * w
     return composeKernel(
       [contiguous(a), contiguous(b.asType(a.dtype)), contiguous(coarse), params],
@@ -647,7 +660,8 @@ public final class FrameGenerator {
   /// The float16 graph with the block inputs assembled by single kernels.
   private func synthesizeFused(_ aFull: MLXArray, _ bFull: MLXArray, phases: MLXArray, motionOnly: Bool = false) -> MLXArray {
     let input0 = Self.block0Input(aFull, bFull, phases: phases)             // [N,hp,wp,16]
-    let coarse = runPacked(block0, input0)
+    let lanes = aFull.dim(0) == 1 ? phaseLanes[phases.size] ?? 0 : 0
+    let coarse = runPacked(block0, input0, phaseLanes: lanes)
     let input1 = Self.block1Input(input0, coarse: coarse, phases: phases)
     return Self.refine(input1, residual: runPacked(block1, input1, motionOnly: motionOnly))
   }
@@ -719,6 +733,29 @@ public final class FrameGenerator {
     return out
   }
 
+  private static let sharePair = ProcessInfo.processInfo.environment["MLXDLSS_FG_SHARED_PAIR"] != "0"
+  private static let autotune = ProcessInfo.processInfo.environment["MLXDLSS_FG_AUTOTUNE"] == "1"
+  private var phaseLanes = [Int: Int]()
+
+  /// Keep one physical pair for a phase batch. The unfused graph needs explicit batches.
+  func predictPair(_ a: MLXArray, _ b: MLXArray, phases: MLXArray) -> MLXArray {
+    if a.dim(0) == 1, phases.size > 1,
+      !Self.sharePair || block1.motion == nil || !Self.fusedInputsEnabled || !FrameGenerationFusedConv.enabled {
+      let shape = [phases.size, a.dim(1), a.dim(2), 3]
+      return motionPrediction(broadcast(a, to: shape), broadcast(b, to: shape), phases: phases)
+    }
+    // Calibrate outside graph tracing. A compiled graph only sees the chosen layout.
+    let count = phases.size
+    if a.dim(0) == 1, (2...3).contains(count), phaseLanes[count] == nil,
+      FrameGenerationFusedConv.simdEnabled == nil, let layer = block0.fusedStem.first,
+      layer.cin == 16, layer.cout == 32 {
+      phaseLanes[count] = Self.autotune
+        ? FrameGenerationPhaseStem.select(batch: count, layer: layer, profile: MLXGPUProfile.current)
+        : (count == 2 ? 8 : 4)
+    }
+    return motionPrediction(a, b, phases: phases)
+  }
+
   /// Only the first five channels are defined. Use synthesize for full exports.
   func motionPrediction(_ a: MLXArray, _ b: MLXArray, phases: MLXArray) -> MLXArray {
     guard block1.motion != nil, Self.fusedInputsEnabled, FrameGenerationFusedConv.enabled else {
@@ -732,14 +769,15 @@ public final class FrameGenerator {
   func interpolationGraph(_ a: MLXArray, _ b: MLXArray, phases: [Float]) throws -> MLXArray {
     try check(a, b)
     guard !phases.isEmpty else { throw Error(description: "at least one phase is needed") }
-    var aa = a, bb = b
-    if a.dim(0) == 1, phases.count > 1 {
-      aa = broadcast(a, to: [phases.count, a.dim(1), a.dim(2), 3])
-      bb = broadcast(b, to: [phases.count, b.dim(1), b.dim(2), 3])
+    guard a.dim(0) == 1 || a.dim(0) == phases.count else {
+      throw Error(description: "\(phases.count) phases for \(a.dim(0)) frame pairs")
     }
-    guard aa.dim(0) == phases.count else { throw Error(description: "\(phases.count) phases for \(aa.dim(0)) frame pairs") }
-    let export = motionPrediction(aa, bb, phases: MLXArray(phases))
-    return Self.compose(aa.asType(.float32), bb.asType(.float32), coarse: export, sigmoidMask: true)
+    if !Self.sharePair, a.dim(0) == 1, phases.count > 1 {
+      let shape = [phases.count, a.dim(1), a.dim(2), 3]
+      return try interpolationGraph(broadcast(a, to: shape), broadcast(b, to: shape), phases: phases)
+    }
+    let export = predictPair(a, b, phases: MLXArray(phases))
+    return Self.compose(a.asType(.float32), b.asType(.float32), coarse: export, sigmoidMask: true)
   }
 
   /// The single frame `[1, H, W, 3]` between `a` and `b` at `phase`.

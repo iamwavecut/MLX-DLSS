@@ -51,6 +51,51 @@ final class NativeSuperResolutionTests: XCTestCase, @unchecked Sendable {
     } catch { XCTAssertTrue(error.localizedDescription.contains("requires video")) }
   }
 
+  func testReusedSessionStartsFreshAfterCancelledExport() async throws {
+    guard #available(macOS 26.0, *), let path = ProcessInfo.processInfo.environment["MLXDLSS_SR_MODEL"] else {
+      throw XCTSkip("Set MLXDLSS_SR_MODEL for the SR session test on macOS 26 or newer")
+    }
+    let folder = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let input = folder.appendingPathComponent("clip.mov")
+    var options = MediaProcessingOptions(dlssSuperResolutionModel: URL(fileURLWithPath: path))
+    options.codec = .prores
+    options.includeAudio = false
+    let writer = try NativeVideoWriter(url: input, width: 96, height: 64, frameRate: 10, options: options, hasAudio: false)
+    for i in 0..<4 {
+      try await writer.append(NativeOpticalFlowTests.texture(width: 96, height: 64, dx: i * 3, dy: i),
+        at: CMTime(value: Int64(i), timescale: 10))
+    }
+    try await writer.finish(at: CMTime(value: 4, timescale: 10))
+    let processor = NativeMediaProcessor(reuseModels: true)
+    let cancelled = folder.appendingPathComponent("cancelled.mov")
+    let job = Task { [options] in
+      try await processor.processVideo(input: input, output: cancelled, options: options) { _ in
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    do {
+      _ = try await job.value
+      XCTFail("Cancelled export should not publish its output")
+    } catch is CancellationError {}
+    XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+    var expected: [Data]?
+    for i in 0...2 {
+      if i == 2 { await processor.releaseModels() }
+      let output = folder.appendingPathComponent("export-\(i).mov")
+      let result = try await processor.processVideo(input: input, output: output, options: options)
+      XCTAssertEqual(result.outputFrames, 4)
+      let reader = try await NativeVideoReader(url: output, options: options)
+      var frames = [Data]()
+      while let frame = try await reader.next() {
+        frames.append(frame.rgb.copyRGBData())
+      }
+      XCTAssertEqual(frames.count, 4)
+      if let expected { XCTAssertEqual(expected, frames) }
+      expected = frames
+    }
+  }
+
   func testUpscaleOriginalsWithTemporalSRAndAutomaticMotion() async throws {
     guard #available(macOS 26.0, *) else { throw XCTSkip("Native video requires macOS 26") }
     let env = ProcessInfo.processInfo.environment
@@ -85,6 +130,12 @@ final class NativeSuperResolutionTests: XCTestCase, @unchecked Sendable {
       count += 1
     }
     XCTAssertEqual(count, 10)
+    options.reuseFrameGenerationMotion = true
+    let joint = try await NativeMediaProcessor().processVideo(input: input,
+      output: directory.appendingPathComponent("joint.mp4"), options: options)
+    XCTAssertEqual(joint.motionBackend, "framegen")
+    XCTAssertEqual(joint.outputFrames, 10)
+    XCTAssertGreaterThan(joint.timing?.motionSeconds ?? 0, 0)
   }
 
   func testImagePreviewExportAndWeightChanges() async throws {

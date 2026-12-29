@@ -143,6 +143,14 @@ let result = try await processor.processVideo(input: inputURL, output: outputURL
 }
 ```
 
+For repeated jobs, keep one `NativeMediaProcessor(reuseModels: true)`.
+It retains one set of FG and SR or VSR weights by file URL and precision.
+It can also retain one SR motion estimator for the same dimensions and
+motion mode. A completed or cancelled job clears temporal history. Submit
+one job at a time. Call `await processor.releaseModels()` between jobs to
+free retained models or before replacing weights at the same URLs.
+The default initializer loads fresh models per job.
+
 For images, omit FG weights and call `processImage`. For a custom frame loop,
 `MLXVideoFrame` imports IOSurface-backed pixel buffers and
 `MLXPixelBufferWriter` exports them; `renderVideoFrame` retains temporal history
@@ -166,6 +174,15 @@ for each phase. Interpolated frames can differ at edges and occlusions.
 With temporal SR the original frames can change too. This option requires
 frame generation, the default `nr-fg` order and one upscaler. It defaults to
 `false`.
+
+For video export with temporal DLSS SR and FG, set
+`options.reuseFrameGenerationMotion = true` to estimate motion from the
+FG prediction. Enable `upscaleOriginalsOnly`, keep `motion = .automatic`
+and omit neural rendering. The first frame starts with empty history.
+Later frames use a confidence-weighted displacement and the configured
+scene-cut threshold. The result reports `motionBackend` as `framegen`.
+This optional mode changes pixels and can change cut decisions. Preview
+requests with this flag set return an error because preview skips FG.
 
 `NativeMediaPreview.render(MediaPreviewRequest(input:isVideo:time:options:))`
 returns original/processed `CGImage`s, the actual selected timestamp and timing.
@@ -194,6 +211,7 @@ The native `process-video` command exposes these options in addition to the
 | `--codec h264\|hevc\|prores`, `--bitrate BPS` | Encoder; ProRes requires MOV |
 | `--factor 2`, `--order nr-fg\|fg-nr`, `--slow-motion on` | FG cadence/order; slow motion preserves audio pitch |
 | `--upscale-originals-only on` | Experimental. Requires FG, `nr-fg` and one 2× upscaler. Only source frames advance SR history. |
+| `--reuse-fg-motion on` | Experimental video export. Requires temporal DLSS SR, FG, automatic motion, originals only and no NR. |
 | `--audio off` | Omit audio |
 | `--vsr-weights PATH` | RTX VSR 2× after NR and FG; also supported by `process-image` |
 | `--sr-model PATH` | Temporal DLSS SR 2× after NR and FG; video only |

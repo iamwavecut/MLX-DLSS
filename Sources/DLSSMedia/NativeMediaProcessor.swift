@@ -11,7 +11,59 @@ public actor NativeMediaProcessor {
   /// (rendering-then-generation order); `MLXDLSS_OVERLAP_MOTION=0` serialises them.
   nonisolated(unsafe) static var overlapMotionEnabled: Bool =
     ProcessInfo.processInfo.environment["MLXDLSS_OVERLAP_MOTION"] != "0"
-  public init() {}
+  private let reuseModels: Bool
+  private var models: VideoModels?
+  private var estimator: (width: Int, height: Int, mode: MediaMotion, flow: NativeOpticalFlow)?
+  private static let pipeline = ProcessInfo.processInfo.environment["MLXDLSS_SR_PIPELINE"]
+
+  public init() { reuseModels = false }
+
+  /// Opt into a single retained set of FG and upscaling models for repeated jobs.
+  /// Treat the files at a given URL as immutable until releaseModels() is called.
+  public init(reuseModels: Bool) { self.reuseModels = reuseModels }
+
+  /// Active jobs retain their own models. This only drops the reusable references.
+  public func releaseModels() {
+    models = nil
+    estimator = nil
+  }
+
+  private func srEstimator(width: Int, height: Int, mode: MediaMotion) throws -> NativeOpticalFlow {
+    if let estimator, estimator.width == width, estimator.height == height, estimator.mode == mode {
+      return estimator.flow
+    }
+    estimator = nil
+    let flow = try NativeOpticalFlow(width: width, height: height, mode: mode)
+    if reuseModels { estimator = (width, height, mode, flow) }
+    return flow
+  }
+
+  private struct VideoModels {
+    struct Key: Equatable {
+      let fg: URL?
+      let vsr: URL?
+      let sr: URL?
+      let half: Bool
+    }
+    let key: Key
+    let generator: MLXNativeFrameGenerator?
+    let upscaler: MLXNativeSuperResolver?
+    let dlss: MLXNativeDLSSSuperResolver?
+  }
+
+  private func videoModels(for options: MediaProcessingOptions) throws -> VideoModels {
+    let key = VideoModels.Key(fg: options.frameGenerationWeights, vsr: options.superResolutionWeights,
+      sr: options.dlssSuperResolutionModel, half: options.precision == .float16)
+    if let models, models.key == key { return models }
+    releaseModels()
+    let result = VideoModels(key: key,
+      generator: try key.fg.map { try MLXNativeFrameGenerator(weightsURL: $0,
+        precision: key.half ? .float16 : .float32) },
+      upscaler: try key.vsr.map { try MLXNativeSuperResolver(weightsURL: $0) },
+      dlss: try key.sr.map { try MLXNativeDLSSSuperResolver(packageURL: $0) })
+    if reuseModels { models = result }
+    return result
+  }
 
   public func processImage(input: URL, output: URL, options: MediaProcessingOptions) async throws -> MediaProcessingResult {
     try options.validate()
@@ -32,14 +84,13 @@ public actor NativeMediaProcessor {
       rendered = try await renderer.renderVideoFrame(source, motion: nil,
         context: .init(streamID: 1, frameIndex: 0), processingScale: options.processingScale, temporal: false)
     }
-    if let weights = options.superResolutionWeights {
-      let upscaler = try MLXNativeSuperResolver(weightsURL: weights)
+    if let upscaler = try videoModels(for: options).upscaler {
       rendered = try await upscaler.upscale(rendered)
     }
     try Task.checkCancellation()
     try await io.write(rendered, to: output)
     return MediaProcessingResult(output: output, inputFrames: 1, outputFrames: 1, sceneResets: 0,
-      elapsedSeconds: seconds(since: start), motionBackend: "disabled")
+      elapsedSeconds: Self.elapsed(since: start), motionBackend: "disabled")
   }
 
   @available(macOS 26.0, *)
@@ -59,16 +110,14 @@ public actor NativeMediaProcessor {
     var timing = MediaStageTiming()
     let reader = try await NativeVideoReader(url: input, options: options)
     guard let first = try await reader.next() else { throw MLXMediaError("No frames in the selected video range") }
-    timing.decodingSeconds = seconds(since: started)
+    timing.decodingSeconds = Self.elapsed(since: started)
     let setupStarted = ContinuousClock.now
     let width = first.rgb.width, height = first.rgb.height
     let renderer = try makeRenderer(width: width, height: height, options: options)
-    let generator = try options.frameGenerationWeights.map { try MLXNativeFrameGenerator(weightsURL: $0,
-      precision: options.precision == .float16 ? .float16 : .float32) }
-    let upscaler = try options.superResolutionWeights.map { try MLXNativeSuperResolver(weightsURL: $0) }
-    let dlss = try options.dlssSuperResolutionModel.map { try MLXNativeDLSSSuperResolver(packageURL: $0) }
-    let srFlow = options.temporal && dlss != nil
-      ? try NativeOpticalFlow(width: width, height: height, mode: options.motion) : nil
+    let resources = try videoModels(for: options)
+    let (generator, upscaler, dlss) = (resources.generator, resources.upscaler, resources.dlss)
+    let srFlow = options.temporal && dlss != nil && !options.reuseFrameGenerationMotion
+      ? try srEstimator(width: width, height: height, mode: options.motion) : nil
     let flow = options.temporal && renderer != nil
       ? try NativeOpticalFlow(width: width, height: height, mode: options.motion) : nil
     let factor = generator == nil ? 1 : options.frameGenerationFactor
@@ -97,13 +146,13 @@ public actor NativeMediaProcessor {
           }
         }
         await writer.finishAudio()
-        return audio == nil ? 0 : seconds(since: started)
+        return audio == nil ? 0 : Self.elapsed(since: started)
       } catch {
         await writer.cancel()
         throw error
       }
     }
-    timing.setupSeconds = seconds(since: setupStarted)
+    timing.setupSeconds = Self.elapsed(since: setupStarted)
     var inputFrames = 0, outputFrames = 0, resets = 0, renderIndex = 0
     var lastDuration = first.duration
     var previousSource: NativeDecodedFrame?
@@ -119,14 +168,14 @@ public actor NativeMediaProcessor {
       } else {
         let motionStarted = ContinuousClock.now
         motion = try await flow?.prepare(source, index: renderIndex, sceneCutThreshold: options.sceneCutThreshold)
-        if flow != nil { timing.motionSeconds += seconds(since: motionStarted) }
+        if flow != nil { timing.motionSeconds += Self.elapsed(since: motionStarted) }
       }
       if motion?.reset == true { resets += 1 }
       let renderingStarted = ContinuousClock.now
       let result = try await renderer.renderVideoFrame(source, motion: motion,
         context: NeuralRenderFrameContext(streamID: 1, frameIndex: UInt64(renderIndex)),
         processingScale: options.processingScale, temporal: options.temporal, evaluated: !scheduled)
-      timing.renderingSeconds += seconds(since: renderingStarted)
+      timing.renderingSeconds += Self.elapsed(since: renderingStarted)
       renderIndex += 1
       return result
     }
@@ -135,17 +184,31 @@ public actor NativeMediaProcessor {
     // bookkeeping the sequential loop does per input frame.
     func emitRendered(_ frame: NativeDecodedFrame, _ display: MLXVideoFrame,
                       isolation: isolated (any Actor)? = #isolation) async throws {
-      let upscaled = options.upscaleOriginalsOnly ? try await upscale(display, index: inputFrames) : nil
+      var pair: FramePairPrediction?
+      var estimated: MLXVideoMotion?
+      if options.reuseFrameGenerationMotion, let generator, let previousDisplay {
+        let start = ContinuousClock.now
+        let prediction = try await generator.predict(previousDisplay, display, factor: factor)
+        timing.generationSeconds += Self.elapsed(since: start)
+        let motionStarted = ContinuousClock.now
+        estimated = prediction.motion(sceneCutThreshold: options.sceneCutThreshold)
+        timing.motionSeconds += Self.elapsed(since: motionStarted)
+        pair = prediction
+      }
+      let upscaled = options.upscaleOriginalsOnly
+        ? try await upscale(display, index: inputFrames, estimated: estimated) : nil
       if let generator, let previousSource, let previousDisplay {
         let generationStarted = ContinuousClock.now
         let intermediates: [MLXVideoFrame]
-        if let upscaled, let previousUpscaled {
+        if let pair, let upscaled, let previousUpscaled {
+          intermediates = try pair.compose(previous: previousUpscaled, current: upscaled)
+        } else if let upscaled, let previousUpscaled {
           intermediates = try await generator.interpolate(previousDisplay, display,
             upscaledPrevious: previousUpscaled, upscaledCurrent: upscaled, factor: factor)
         } else {
           intermediates = try await generator.interpolate(previousDisplay, display, factor: factor)
         }
-        timing.generationSeconds += seconds(since: generationStarted)
+        timing.generationSeconds += Self.elapsed(since: generationStarted)
         for (index, intermediate) in intermediates.enumerated() {
           let time = previousSource.time + CMTimeMultiplyByRatio(frame.time - previousSource.time,
             multiplier: Int32(index + 1), divisor: Int32(factor))
@@ -159,26 +222,29 @@ public actor NativeMediaProcessor {
       lastDuration = frame.duration
       previousSource = frame
       await progress(MediaProgress(inputFrames: inputFrames, outputFrames: outputFrames,
-        estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: seconds(since: started)))
+        estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: Self.elapsed(since: started)))
     }
 
-    func upscale(_ frame: MLXVideoFrame, index: Int,
+    func upscale(_ frame: MLXVideoFrame, index: Int, estimated: MLXVideoMotion? = nil,
                  isolation: isolated (any Actor)? = #isolation) async throws -> MLXVideoFrame {
       try Task.checkCancellation()
       var frame = frame
       if let dlss {
         let motionStarted = ContinuousClock.now
-        let motion = try await srFlow?.prepare(frame, index: index, sceneCutThreshold: options.sceneCutThreshold)
-        if srFlow != nil { timing.motionSeconds += seconds(since: motionStarted) }
+        var motion = estimated
+        if let srFlow {
+          motion = try await srFlow.prepare(frame, index: index, sceneCutThreshold: options.sceneCutThreshold)
+          timing.motionSeconds += Self.elapsed(since: motionStarted)
+        }
         if renderer == nil && motion?.reset == true { resets += 1 }
         let upscalingStarted = ContinuousClock.now
         frame = try await dlss.upscale(frame, motion: motion, temporal: options.temporal)
-        timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + seconds(since: upscalingStarted)
+        timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + Self.elapsed(since: upscalingStarted)
       }
       if let upscaler {
         let upscalingStarted = ContinuousClock.now
         frame = try await upscaler.upscale(frame)
-        timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + seconds(since: upscalingStarted)
+        timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + Self.elapsed(since: upscalingStarted)
       }
       return frame
     }
@@ -190,8 +256,21 @@ public actor NativeMediaProcessor {
       let time = CMTimeMultiply(sourceTime - first.time, multiplier: Int32(timeScale))
       let encodingStarted = ContinuousClock.now
       try await writer.append(frame, at: time)
-      timing.encodingSeconds += seconds(since: encodingStarted)
+      timing.encodingSeconds += Self.elapsed(since: encodingStarted)
       outputFrames += 1
+    }
+
+    // Read one frame ahead and pack the previous result while the temporal
+    // model advances once, strictly in source order. No unbounded producer.
+    let pipeline = renderer == nil && generator == nil && (dlss != nil || upscaler != nil)
+      && (Self.pipeline.map { $0 == "1" } ?? (srFlow != nil && options.motion != .zero))
+    var pendingOutput: (MLXVideoFrame, CMTime)?
+    func flush(_ pending: (MLXVideoFrame, CMTime)?,
+               isolation: isolated (any Actor)? = #isolation) async throws {
+      guard let (image, time) = pending else { return }
+      try await emit(image, sourceTime: time, upscaled: true)
+      await progress(MediaProgress(inputFrames: outputFrames, outputFrames: outputFrames,
+        estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: Self.elapsed(since: started)))
     }
 
     do {
@@ -207,10 +286,38 @@ public actor NativeMediaProcessor {
         let elapsed = started.duration(to: .now).components
         return (motion, Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
       } : nil
+      var preparedMotion: MLXVideoMotion?
+      if pipeline, let srFlow {
+        let start = ContinuousClock.now
+        preparedMotion = try await srFlow.prepare(first.rgb, index: 0, sceneCutThreshold: threshold)
+        timing.motionSeconds += Self.elapsed(since: start)
+      }
       while let frame = current {
         try Task.checkCancellation()
         if let previousSource, frame.time <= previousSource.time {
           throw MLXMediaError("Input video timestamps are not increasing")
+        }
+        if pipeline {
+          let nextIndex = inputFrames + 1
+          let motion = preparedMotion
+          async let ahead = Self.readAhead(reader, flow: srFlow, index: nextIndex, threshold: threshold)
+          async let processed = Self.upscaleFrame(frame.rgb, dlss: dlss, upscaler: upscaler,
+            motion: motion, temporal: options.temporal)
+          try await flush(pendingOutput)
+          pendingOutput = nil
+          let (image, duration) = try await processed
+          timing.superResolutionSeconds = (timing.superResolutionSeconds ?? 0) + duration
+          if motion?.reset == true { resets += 1 }
+          pendingOutput = (image, frame.time)
+          inputFrames = nextIndex
+          previousSource = frame
+          lastDuration = frame.duration
+          let (next, vectors, decoding, estimation) = try await ahead
+          timing.decodingSeconds += decoding
+          timing.motionSeconds += estimation
+          current = next
+          preparedMotion = vectors
+          continue
         }
         if overlap {
           // Wait for this frame's motion (in order), decode the next frame and
@@ -221,7 +328,7 @@ public actor NativeMediaProcessor {
           timing.motionSeconds += motionSeconds
           let decodingStarted = ContinuousClock.now
           let next = try await reader.next()
-          timing.decodingSeconds += seconds(since: decodingStarted)
+          timing.decodingSeconds += Self.elapsed(since: decodingStarted)
           if let next {
             let index = renderIndex + 1
             pendingMotion = Task.detached { [flow, rgb = next.rgb] in
@@ -245,7 +352,7 @@ public actor NativeMediaProcessor {
           if let generator, let previousSource {
             let generationStarted = ContinuousClock.now
             let intermediates = try await generator.interpolate(previousSource.rgb, frame.rgb, factor: factor)
-            timing.generationSeconds += seconds(since: generationStarted)
+            timing.generationSeconds += Self.elapsed(since: generationStarted)
             for (index, intermediate) in intermediates.enumerated() {
               let time = previousSource.time + CMTimeMultiplyByRatio(frame.time - previousSource.time,
                 multiplier: Int32(index + 1), divisor: Int32(factor))
@@ -257,17 +364,18 @@ public actor NativeMediaProcessor {
           lastDuration = frame.duration
           previousSource = frame
           await progress(MediaProgress(inputFrames: inputFrames, outputFrames: outputFrames,
-            estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: seconds(since: started)))
+            estimatedInputFrames: reader.estimatedFrames, sceneResets: resets, elapsedSeconds: Self.elapsed(since: started)))
         } else {
           try await emitRendered(frame, render(frame.rgb))
         }
         let decodingStarted = ContinuousClock.now
         current = try await reader.next()
-        timing.decodingSeconds += seconds(since: decodingStarted)
+        timing.decodingSeconds += Self.elapsed(since: decodingStarted)
       }
       if let pending = pendingDisplay {
         try await emitRendered(pending.frame, pending.display)
       }
+      try await flush(pendingOutput)
       // The final original frame lasts one output interval, matching (N-1)*F+1
       // frames. VFR intervals before it retain their original presentation times.
       let end = CMTimeMultiply(previousSource!.time - first.time +
@@ -277,14 +385,19 @@ public actor NativeMediaProcessor {
       await writer.finishVideo(at: end)
       timing.audioSeconds = try await audioTask.value
       try await writer.finish(at: end)
-      timing.encodingSeconds += seconds(since: encodingStarted)
+      timing.encodingSeconds += Self.elapsed(since: encodingStarted)
       try Task.checkCancellation()
       try FileManager.default.moveItem(at: temporary, to: output)
       await reader.cancel()
       await audio?.cancel()
-      let elapsed = seconds(since: started)
+      if reuseModels {
+        await dlss?.reset()
+        await srFlow?.reset()
+      }
+      let elapsed = Self.elapsed(since: started)
       return MediaProcessingResult(output: output, inputFrames: inputFrames, outputFrames: outputFrames,
-        sceneResets: resets, elapsedSeconds: elapsed, motionBackend: srFlow?.backend ?? flow?.backend ?? "disabled",
+        sceneResets: resets, elapsedSeconds: elapsed,
+        motionBackend: options.reuseFrameGenerationMotion ? "framegen" : srFlow?.backend ?? flow?.backend ?? "disabled",
         timing: timing, millisecondsPerInputFrame: inputFrames > 0 ? elapsed * 1000 / Double(inputFrames) : nil)
     } catch {
       audioTask.cancel()
@@ -292,8 +405,38 @@ public actor NativeMediaProcessor {
       await reader.cancel()
       await audio?.cancel()
       _ = try? await audioTask.value
+      if reuseModels {
+        await dlss?.reset()
+        await srFlow?.reset()
+      }
       throw error
     }
+  }
+
+  @available(macOS 26.0, *)
+  private static func readAhead(_ reader: NativeVideoReader, flow: NativeOpticalFlow?,
+    index: Int, threshold: Float
+  ) async throws -> (NativeDecodedFrame?, MLXVideoMotion?, Double, Double) {
+    let start = ContinuousClock.now
+    let frame = try await reader.next()
+    let decoding = elapsed(since: start)
+    guard let frame, let flow else { return (frame, nil, decoding, 0) }
+    try Task.checkCancellation()
+    let motionStart = ContinuousClock.now
+    let motion = try await flow.prepare(frame.rgb, index: index, sceneCutThreshold: threshold)
+    return (frame, motion, decoding, elapsed(since: motionStart))
+  }
+
+  private static func upscaleFrame(_ frame: MLXVideoFrame, dlss: MLXNativeDLSSSuperResolver?,
+    upscaler: MLXNativeSuperResolver?, motion: MLXVideoMotion?, temporal: Bool
+  ) async throws -> (MLXVideoFrame, Double) {
+    try Task.checkCancellation()
+    let start = ContinuousClock.now
+    let result: MLXVideoFrame
+    if let dlss { result = try await dlss.upscale(frame, motion: motion, temporal: temporal) }
+    else if let upscaler { result = try await upscaler.upscale(frame) }
+    else { throw MLXMediaError("Missing video upscaler") }
+    return (result, elapsed(since: start))
   }
 
   private func makeRenderer(width: Int, height: Int, options: MediaProcessingOptions) throws -> MLXNeuralRenderingDeviceTemporalBackend? {
@@ -305,7 +448,7 @@ public actor NativeMediaProcessor {
         detailStrength: options.detailStrength, colourStrength: options.colourStrength, radius: options.detailRadius))
   }
 
-  private func seconds(since start: ContinuousClock.Instant) -> Double {
+  private static func elapsed(since start: ContinuousClock.Instant) -> Double {
     let elapsed = start.duration(to: .now).components
     return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
   }

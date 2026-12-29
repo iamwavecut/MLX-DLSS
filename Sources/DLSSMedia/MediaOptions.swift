@@ -23,6 +23,8 @@ public struct MediaProcessingOptions: Equatable, Sendable {
   public var order: MediaEffectOrder = .renderingThenGeneration
   /// Predict motion at input resolution and warp the upscaled originals.
   public var upscaleOriginalsOnly = false
+  /// Experimental video export. Derive SR motion from the first and last FG phases.
+  public var reuseFrameGenerationMotion = false
   public var temporal = true
   public var motion: MediaMotion = .automatic
   public var sceneCutThreshold: Float = 0.3
@@ -62,6 +64,12 @@ public struct MediaProcessingOptions: Equatable, Sendable {
       guard frameGenerationWeights != nil, superResolutionWeights != nil || dlssSuperResolutionModel != nil,
         order == .renderingThenGeneration else {
         throw MLXMediaError("Upscaling originals only requires frame generation, one upscaler and nr-fg order")
+      }
+    }
+    if reuseFrameGenerationMotion {
+      guard upscaleOriginalsOnly, dlssSuperResolutionModel != nil, renderingModel == nil,
+        temporal, motion == .automatic else {
+        throw MLXMediaError("Reusing FG motion requires temporal DLSS SR, originals only, automatic motion and no neural rendering")
       }
     }
     guard processingScale.isFinite, (0.25...4).contains(processingScale),
