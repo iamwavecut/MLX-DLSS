@@ -4,6 +4,19 @@ import XCTest
 @testable import DLSSMLX
 
 final class MLXVideoOutputTests: XCTestCase {
+  func testReducedResolutionReconstructsOnlyTheCorrection() throws {
+    let source = MLXArray((0..<105).map { Float(($0 * 7) % 31) / 32 }, [1, 5, 7, 3])
+    let composition = MLXVideoComposition(options: try .init(width: 7, height: 5))
+    for (w, h) in [(4, 3), (2, 1), (4, 3)] {
+      let input = composition.resample(source, width: w, height: h)
+      let actual = composition(input, source: source, networkInput: input)
+      XCTAssertEqual(actual.asArray(Float.self), source.asArray(Float.self))
+      let brighter = composition(input + 0.125, source: source, networkInput: input)
+      let expected = clip(source + 0.125, min: 0, max: 1)
+      XCTAssertLessThan(abs(brighter - expected).max().item(Float.self), 1e-6)
+    }
+  }
+
   func testBoxAveragesEveryPixelAndKeepsChannelsSeparate() throws {
     for factor in [2, 3, 4] {
       let h = 3, w = 5, inputWidth = w * factor, inputHeight = h * factor

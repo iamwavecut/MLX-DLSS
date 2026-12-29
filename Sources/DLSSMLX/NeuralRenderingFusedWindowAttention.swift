@@ -164,7 +164,8 @@ enum NeuralRenderingFusedWindowAttention {
           if (part == 0) {
             qt[o] = tile[o];
           } else {
-            simdgroup_store(tile[o], (part == 1 ? K : V) + simd * 8 * 32 + o * 8, 32, ulong2(0), false);
+            // Store each key tile transposed once for all eight query rows.
+            simdgroup_store(tile[o], (part == 1 ? K : V) + simd * 8 * 32 + o * 8, 32, ulong2(0), part == 1);
           }
         }
       }
@@ -185,7 +186,7 @@ enum NeuralRenderingFusedWindowAttention {
         _Pragma("clang loop unroll(full)")
         for (uint k = 0; k < 4; ++k) {
           simdgroup_matrix<half, 8, 8> right;
-          simdgroup_load(right, K + j * 8 * 32 + k * 8, 32, ulong2(0), true);
+          simdgroup_load(right, K + j * 8 * 32 + k * 8, 32, ulong2(0), false);
           simdgroup_multiply_accumulate(acc, qt[k], right, acc);
         }
         half2 score = half2(half(acc.thread_elements()[0]), half(acc.thread_elements()[1]))

@@ -56,13 +56,32 @@ public final class DLSSSuperResolver {
     let model: String
     let postprocessSHA256: String
   }
+  private static let profile = ProcessInfo.processInfo.environment["MLXDLSS_SR_PROFILE"] == "1"
+  private var lastTime = ContinuousClock.now
+
+  private func measure(_ label: String, _ tensors: MLXArray...) {
+    guard Self.profile else { return }
+    eval(tensors)
+    let now = ContinuousClock.now
+    let d = lastTime.duration(to: now).components
+    let ms = Double(d.seconds) * 1000 + Double(d.attoseconds) / 1e15
+    FileHandle.standardError.write(Data("SR \(label) \(String(format: "%.3f", ms)) ms\n".utf8))
+    lastTime = .now
+  }
+
+  private let optimized: Bool
   private let weights: [String: MLXArray]
   private let postprocess: MLXFast.MLXFastKernel
   private var history: (color: MLXArray, luma: MLXArray, hidden: MLXArray)?
   private var dimensions: [Int] = []
   private var frameIndex = 0
 
-  public init(packageURL: URL) throws {
+  public convenience init(packageURL: URL) throws {
+    try self.init(packageURL: packageURL, optimized: true)
+  }
+
+  init(packageURL: URL, optimized: Bool) throws {
+    self.optimized = optimized
     let manifest = try JSONDecoder().decode(
       Manifest.self,
       from: Data(contentsOf: packageURL.appendingPathComponent("manifest.json")))
@@ -114,6 +133,7 @@ public final class DLSSSuperResolver {
   public func upscale(_ rgb: MLXArray, motion: MLXArray? = nil, reset: Bool = false) throws
     -> MLXArray
   {
+    if Self.profile { lastTime = .now }
     guard rgb.ndim == 4, rgb.dim(0) == 1, rgb.dim(3) == 3,
       rgb.dim(1) > 0, rgb.dim(2) > 0, rgb.dim(1) <= 4096, rgb.dim(2) <= 4096,
       rgb.dtype == .float16 || rgb.dtype == .float32
@@ -162,6 +182,7 @@ public final class DLSSSuperResolver {
       [color, previous.0, previous.2, flow, depth, shape, controls],
       grid: (nw * nh, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[nh, nw, 16]],
       outputDTypes: [.float16])[0]
+    measure("prepare", prepared)
     let features = network(prepared, Self.specifications(width: nw, height: nh, frame: frameIndex))
     let params = MLXArray(Self.parameters(geometry, reset: first))
     let output = postprocess(
@@ -172,12 +193,12 @@ public final class DLSSSuperResolver {
       grid: (hw, hh, 1), threadGroup: (16, 16, 1),
       outputShapes: [[oh, ow, 4], [hh, hw, 4], [hh * 2, hw * 2, 1], [nh, nw, 4]],
       outputDTypes: [.float32, .float16, .float16, .float16], initValue: 0)
-    eval(output)
+    measure("reconstruct", output[0])
     history = (output[1].asType(.float32), output[2].asType(.float32), output[3].asType(.float32))
-    eval(history!.color, history!.luma, history!.hidden)
     frameIndex = (frameIndex + 1) % 8
     let result = contiguous(output[0][0..., 0..., 0..<3].expandedDimensions(axis: 0))
-    eval(result)
+    eval(result, history!.color, history!.luma, history!.hidden)
+    measure("finish", result)
     return result
   }
 
@@ -265,17 +286,25 @@ public final class DLSSSuperResolver {
     put(280, UInt64(2) << 32)
     return bytes
   }
-  private func half(_ x: MLXArray) -> MLXArray { x.asType(.float16) }
+  private static func half(_ x: MLXArray) -> MLXArray { x.asType(.float16) }
   private func mm(_ x: MLXArray, _ w: MLXArray, _ bias: MLXArray? = nil) -> MLXArray {
+    if optimized, SRProjection.enabled, Device.defaultDevice().deviceType == .gpu {
+      return SRProjection.apply(x, w, bias)
+    }
+    let x = x.ndim == 2 ? broadcast(x, to: [w.dim(0), x.dim(0), x.dim(1)]) : x
+    return Self.referenceProjection(x, w, bias)
+  }
+
+  static func referenceProjection(_ x: MLXArray, _ w: MLXArray, _ bias: MLXArray?) -> MLXArray {
     var y = bias ?? zeros([x.dim(0), x.dim(1), w.dim(-1)], dtype: .float16)
     for k in stride(from: 0, to: x.dim(-1), by: 8) {
       let a = x[0..., 0..., k..<(k + 8)].asType(.float32)
       let b = (w.ndim == 2 ? w[k..<(k + 8), 0...] : w[0..., k..<(k + 8), 0...]).asType(.float32)
-      y = half(matmul(a, b) + y.asType(.float32))
+      y = (matmul(a, b) + y.asType(.float32)).asType(.float16)
     }
     return y
   }
-  private func reduceHalf(_ x: MLXArray) -> MLXArray {
+  private static func reduceHalf(_ x: MLXArray) -> MLXArray {
     var s = half(x[0..., 0..., 0..<16] + x[0..., 0..., 16..<32])
     for i in stride(from: 32, to: x.dim(-1), by: 32) {
       s = half(s + half(x[0..., 0..., i..<(i + 16)] + x[0..., 0..., (i + 16)..<(i + 32)]))
@@ -287,11 +316,21 @@ public final class DLSSSuperResolver {
     return half(s[0..., 0..., 0..<1] + s[0..., 0..., 1..<2])
   }
   private func normalized(_ x: MLXArray, _ gamma: MLXArray) -> MLXArray {
+    if optimized, SRWindowOperations.enabled { return SRWindowOperations.normalize(x, gamma) }
+    return Self.referenceNormalized(x, gamma)
+  }
+
+  static func referenceNormalized(_ x: MLXArray, _ gamma: MLXArray) -> MLXArray {
     let sum = reduceHalf(half(x * x)).asType(.float32)
     let inverse = half(which(sum .> 0, rsqrt(sum), MLXArray(Float(0))))
     return half(x * half(inverse * gamma))
   }
   private func probabilities(_ x: MLXArray) -> MLXArray {
+    if optimized, SRWindowOperations.enabled { return SRWindowOperations.probabilities(x) }
+    return Self.referenceProbabilities(x)
+  }
+
+  static func referenceProbabilities(_ x: MLXArray) -> MLXArray {
     let t = clip(x, min: -21.640625, max: 21.640625)
     let factor = half(half(t * t).asType(.float32) * -0.0007119178771972656 + 1)
     let power = half(t.asType(.float32) * factor.asType(.float32) - 5.05078125)
@@ -299,6 +338,11 @@ public final class DLSSSuperResolver {
     return half(e * half(1 / reduceHalf(e).asType(.float32)))
   }
   private func activation(_ x: MLXArray) -> MLXArray {
+    if optimized, SRWindowOperations.enabled { return SRWindowOperations.activation(x) }
+    return Self.referenceActivation(x)
+  }
+
+  static func referenceActivation(_ x: MLXArray) -> MLXArray {
     let t = clip(x, min: -2, max: 2).asType(.float32)
     let slope = half(
       MLXArray(Float(Float16(Float(bitPattern: 0x3ed3_06eb)))) - MLXArray(
@@ -306,6 +350,11 @@ public final class DLSSSuperResolver {
     return half(x * half(0.5 + t * slope.asType(.float32)))
   }
   private func windows(_ image: MLXArray, _ s: Spec, scale: Int = 1) -> MLXArray {
+    if optimized, SRWindowOperations.enabled { return SRWindowOperations.windows(image, s, scale: scale) }
+    return Self.referenceWindows(image, s, scale: scale)
+  }
+
+  static func referenceWindows(_ image: MLXArray, _ s: Spec, scale: Int = 1) -> MLXArray {
     let width = s.width / scale
     let height = s.height / scale
     let side = 8 / scale
@@ -350,14 +399,14 @@ public final class DLSSSuperResolver {
           0, 1, 3, 2, 4, 5
         ).reshaped(n, 64, c)
         let skip = skips[12 - s.stage]!
-        x = half(up + windows(skip, s))
+        x = Self.half(up + windows(skip, s))
       } else {
         x = windows(input, s)
         if s.stage == 1 { x = maximum(mm(x, w("embedding"), w("embeddingBias")), 0) }
       }
       let norm = normalized(x, w("norm"))
       let earlyResidual = (s.stage == 1 || s.stage == 11)
-      var y = earlyResidual ? half(x + w("attentionBias")) : w("attentionBias")
+      var y = earlyResidual ? Self.half(x + w("attentionBias")) : w("attentionBias")
       for head in 0..<s.heads {
         let v = mm(norm, w("v\(head)"))
         var p = w("position\(head)")
@@ -366,12 +415,11 @@ public final class DLSSSuperResolver {
           let k = mm(norm, w("k\(head)"))
           p = probabilities(mm(q, k.transposed(0, 2, 1), p))
         }
-        p = broadcast(p, to: [n, 64, 64])
         y = mm(mm(p, v), w("projection\(head)"), y)
       }
-      if !earlyResidual { y = half(y + x) }
-      let ff = activation(mm(half(y * w("ffScale")), w("ffUp"), w("ffBias")))
-      y = mm(ff, w("ffDown"), half(y + w("ffOutputBias")))
+      if !earlyResidual { y = Self.half(y + x) }
+      let ff = activation(mm(Self.half(y * w("ffScale")), w("ffUp"), w("ffBias")))
+      y = mm(ff, w("ffDown"), Self.half(y + w("ffOutputBias")))
       if s.stage <= 5 {
         skips[s.stage] = image(y, s)
         let folded = y.reshaped(n, 4, 2, 4, 2, c).transposed(0, 1, 3, 2, 4, 5).reshaped(
@@ -386,7 +434,8 @@ public final class DLSSSuperResolver {
       } else {
         input = image(y, s)
       }
-      eval(input)
+      if Self.profile { measure("block-\(s.stage)", input) }
+      else if !optimized || !SRProjection.enabled || !SRWindowOperations.enabled { eval(input) }
     }
     return input
   }

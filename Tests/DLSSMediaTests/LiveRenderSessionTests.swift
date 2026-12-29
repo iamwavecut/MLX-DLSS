@@ -85,16 +85,17 @@ final class LiveRenderSessionTests: XCTestCase, @unchecked Sendable {
     let frame = try rgb(0.35)
     let guides = try MLXEngineGuides(width: 64, height: 64, motionUV: Data(count: 64 * 64 * 8),
       depth: Data(count: 64 * 64 * 4))
-    for (i, index) in [0, 1, 3, 4, 5, 6, 7, 8, 9].enumerated() {
+    for (i, index) in [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11].enumerated() {
       let context = NeuralRenderFrameContext(streamID: i >= 5 ? 2 : 1, frameIndex: UInt64(index),
         discontinuity: i == 4 ? .sceneCut : nil)
-      let input = LiveRenderInput(frame: frame, context: context,
+      var input = LiveRenderInput(frame: frame, context: context,
         motion: i < 3 ? .engine(guides) : i < 7 ? .zero : .estimate,
         controls: (i == 1 ? NeuralRenderingControlProfile.natural : .standard).featureControls,
         intensity: i == 1 ? 0.5 : 1, protectionMask: i == 6 ? Data(repeating: 255, count: 4096) : nil)
+      if i < 3 || i >= 9 { input.processingScale = 0.5 }
       let result = try await session.submit(input)
       let output = try XCTUnwrap(result)
-      XCTAssertEqual(output.historyReset, ![1, 6, 8].contains(i))
+      XCTAssertEqual(output.historyReset, ![1, 6, 8, 10].contains(i))
       XCTAssertEqual(output.context, context)
       XCTAssertGreaterThan(output.latency, .zero)
       if i == 6 { XCTAssertEqual(output.frame.copyRGBData(), frame.copyRGBData()) }

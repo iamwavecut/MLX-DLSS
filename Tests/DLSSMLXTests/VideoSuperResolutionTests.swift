@@ -8,6 +8,49 @@ final class VideoSuperResolutionTests: XCTestCase {
     VideoSuperResolver.weightShapes.mapValues { zeros($0, dtype: .float16) }
   }
 
+  func testBiasELUMatchesEveryFiniteHalf() {
+    let values = (0...Int(UInt16.max)).map { Float16(bitPattern: UInt16($0)) }
+    let input = MLXArray(values.map { $0.isFinite ? $0 : 0 }, [1,32,64,32])
+    let offsets = MLXArray((0..<32).map { Float16($0 - 16) / 32 })
+    for bias in [MLXArray.zeros([32], dtype: .float16), offsets] {
+      let result = VideoSuperResolver.biasELU(input, bias)
+      let expected = VideoSuperResolver.referenceELU(input + bias)
+      XCTAssertEqual((result .!= expected).sum().item(Int32.self), 0)
+    }
+  }
+
+  func testCubicCompositionMatchesMLXAtBordersAndAcrossBatches() throws {
+    MLXRandom.seed(73)
+    let model = try VideoSuperResolver(weights: zeroWeights())
+    for (n,h,w,oh,ow) in [(2, 32, 32, 1, 1), (2, 32, 64, 21, 61), (1, 256, 512, 256, 512)] {
+      let base = ((round(MLXRandom.uniform(0..<1, [n,w,h,3]) * 255)) / 255 * 2 - 1)
+        .asType(.float16).transposed(0,2,1,3)
+      let head = MLXRandom.uniform(-1..<1, [n,w/2,h/2,48]).asType(.float16).transposed(0,2,1,3)
+      let actual = VideoSuperResolver.compose(base, head: head, height: oh, width: ow)
+      let expected = model.referenceOutput(base, head: head, height: oh, width: ow)
+      XCTAssertEqual(actual.shape, [n,2*oh,2*ow,3])
+      XCTAssertEqual((actual .!= expected).sum().item(Int32.self), 0, "max \(abs(actual - expected).max().item(Float.self))")
+    }
+  }
+
+  func testVideoUpscaleTimingWhenConfigured() throws {
+    guard let path = ProcessInfo.processInfo.environment["MLXDLSS_VSR_WEIGHTS"] else {
+      throw XCTSkip("Set MLXDLSS_VSR_WEIGHTS to benchmark video super resolution")
+    }
+    let model = try VideoSuperResolver(weightsURL: URL(fileURLWithPath: path))
+    for (h,w) in [(360,640),(720,1280),(1080,1920)] {
+      let input = MLXRandom.uniform(0..<1, [1,h,w,3])
+      eval(input)
+      for i in 0..<7 {
+        let start = ContinuousClock.now
+        let image = try model.upscale(input)
+        eval(image)
+        let d = start.duration(to: .now)
+        print("vsr \(h)x\(w) \(i) \(Double(d.components.seconds)*1000+Double(d.components.attoseconds)/1e15) ms")
+      }
+    }
+  }
+
   func testOutputHeadQuantizationShufflePaddingAndBatch() throws {
     var weights = zeroWeights()
     let bias = (0..<48).map { Float16(Float($0 - 24) / 24) }

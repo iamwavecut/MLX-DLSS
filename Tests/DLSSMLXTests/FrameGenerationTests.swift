@@ -27,6 +27,18 @@ final class FrameGenerationTests: XCTestCase {
     return MLXArray((0..<count).map { _ in generator.uniform() }, shape)
   }
 
+  func testPackedRefinementMatchesSeparateUpsampleAcrossPhases() {
+    let phases = MLXArray([Float(0.25), 0.5, 0.75])
+    let candidates = random([3, 16, 32, 16], seed: 53).asType(.float16)
+    let coarse = ((random([3, 8, 16, 8], seed: 54) - 0.5) * 4).asType(.float16)
+    let residual = (random([3, 16, 32, 8], seed: 55) - 0.5).asType(.float16)
+    let input = FrameGenerator.block1Input(candidates, coarse: coarse, phases: phases)
+    let actual = FrameGenerator.refine(input, residual: residual)
+    let up = FrameGenerator.upsample2(coarse)
+    let expected = concatenated([up[0..., 0..., 0..., 0..<4] * 2, up[0..., 0..., 0..., 4..<8]], axis: 3) + residual
+    XCTAssertEqual((actual .!= expected).sum().item(Int32.self), 0)
+  }
+
   /// CPU bilinear fetch with index clamping, the contract of both kernels.
   private func fetch(_ image: [Float], height: Int, width: Int, channels: Int, x: Float, y: Float, c: Int) -> Float {
     let x0f = x.rounded(.down), y0f = y.rounded(.down)

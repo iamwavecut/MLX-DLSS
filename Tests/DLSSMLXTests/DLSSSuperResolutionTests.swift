@@ -5,6 +5,74 @@ import XCTest
 @testable import DLSSMLX
 
 final class DLSSSuperResolutionTests: XCTestCase {
+  func testRoundedProjectionWithBatchedMatricesAndBiases() {
+    MLXRandom.seed(77)
+    for (m,k,c) in [(16,640,160), (64,16,32), (64,32,48), (64,64,32), (64,160,640)] {
+      let x = MLXRandom.normal([3,k,m]).asType(.float16).transposed(0,2,1)
+      let w = MLXRandom.normal([3,c,k]).asType(.float16).transposed(0,2,1)
+      let b = MLXRandom.normal([3,m,c]).asType(.float16)
+      let cases: [(MLXArray,MLXArray,MLXArray?)] = [
+        (x,w[0],nil), (x,w[0],b[0,0]), (x,w,b[0]), (x,w[0],b), (x[0],w,nil),
+      ]
+      for (a, weight, bias) in cases {
+        let ref = DLSSSuperResolver.referenceProjection(a.ndim == 2 ? broadcast(a, to: x.shape) : a, weight, bias)
+        let actual = SRProjection.apply(a, weight, bias)
+        XCTAssertEqual(ref.shape, actual.shape)
+        let differing = (ref.view(dtype: .uint16) .!= actual.view(dtype: .uint16)).sum().item(Int32.self)
+        XCTAssertEqual(differing, 0, "x=\(a.shape), w=\(weight.shape), bias=\(bias?.shape ?? [])")
+      }
+    }
+  }
+
+  func testFusedSRRowOperationsPreserveHalfRounding() {
+    func match(_ actual: MLXArray, _ expected: MLXArray, _ op: String) {
+      XCTAssertEqual(actual.shape, expected.shape)
+      XCTAssertEqual((actual.view(dtype: .uint16) .!= expected.view(dtype: .uint16)).sum().item(Int32.self), 0, op)
+    }
+    MLXRandom.seed(340)
+    for c in Set(DLSSSuperResolver.channels).sorted() {
+      let x = MLXRandom.normal([5,c,64]).asType(.float16).transposed(0,2,1)
+      let g = MLXRandom.normal([c]).asType(.float16)
+      for v in [x, x * 0, x * 100] {
+        match(SRWindowOperations.normalize(v, g), DLSSSuperResolver.referenceNormalized(v, g), "norm \(c)")
+      }
+      match(SRWindowOperations.activation(x), DLSSSuperResolver.referenceActivation(x), "activation \(c)")
+    }
+    let scores = (MLXRandom.normal([37,64,64]) * 12).asType(.float16)
+    match(SRWindowOperations.probabilities(scores), DLSSSuperResolver.referenceProbabilities(scores), "probabilities")
+  }
+
+  func testFusedSRWindowReflectionAcrossPhases() {
+    for frame in 0..<8 {
+      for s in DLSSSuperResolver.specifications(width: 288, height: 256, frame: frame) {
+        for scale in s.stage >= 7 ? [1,2] : [1] {
+          let input = MLXRandom.normal([s.width/scale,s.height/scale,8]).asType(.float16).transposed(1,0,2)
+          let a = SRWindowOperations.windows(input, s, scale: scale)
+          let b = DLSSSuperResolver.referenceWindows(input, s, scale: scale)
+          XCTAssertEqual((a .!= b).sum().item(Int32.self), 0, "frame \(frame) stage \(s.stage) scale \(scale)")
+        }
+      }
+    }
+  }
+
+  func testExternalSRMatchesReferenceBeforeEncoding() throws {
+    guard let path = ProcessInfo.processInfo.environment["MLXDLSS_SR_MODEL"] else {
+      throw XCTSkip("Set MLXDLSS_SR_MODEL for the eight-phase SR comparison")
+    }
+    let package = URL(fileURLWithPath: path)
+    let reference = try DLSSSuperResolver(packageURL: package, optimized: false)
+    let candidate = try DLSSSuperResolver(packageURL: package)
+    MLXRandom.seed(312)
+    for frame in 0...8 {
+      let rgb = MLXRandom.uniform(0..<1, [1, 257, 533, 3])
+      let motion = MLXRandom.uniform(-3..<3, [1, 257, 533, 2])
+      let a = try reference.upscale(rgb, motion: motion, reset: frame == 8)
+      let b = try candidate.upscale(rgb, motion: motion, reset: frame == 8)
+      XCTAssertTrue(isFinite(b).all().item(Bool.self))
+      XCTAssertEqual((a.view(dtype: .uint32) .!= b.view(dtype: .uint32)).sum().item(Int32.self), 0, "frame \(frame)")
+    }
+  }
+
   func testGeometryAndWindowCycle() {
     XCTAssertEqual(
       DLSSSuperResolver.geometry(width: 97, height: 65), [97, 65, 194, 130, 256, 256, 208, 144])

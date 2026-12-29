@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import torch
 
-from mlxdlss.framegen import FRAMEGEN_TENSORS, FrameGenerator, box2, photometric_error
+from mlxdlss.framegen import FRAMEGEN_TENSORS, FrameGenerator, _border_sample, box2, photometric_error
 from mlxdlss.tools import extract_dlssg_weights as fgx
 
 
@@ -35,6 +35,15 @@ class FrameGenTests(unittest.TestCase):
     def setUpClass(cls):
         cls.weights = synthetic_framegen_weights()
         cls.fg = FrameGenerator(cls.weights, device="cpu")
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "MPS required")
+    def test_mps_border_sampling_matches_cpu(self):
+        image = torch.arange(24, dtype=torch.float32).reshape(1, 2, 3, 4) / 32
+        grid = torch.tensor([[[[-2., 1.5], [0.25, -2.], [1., 1.], [0.5, -0.5], [2., -1.]]]])
+        expected = _border_sample(image, grid)
+        for dtype in (torch.float16, torch.float32):
+            actual = _border_sample(image.to("mps", dtype), grid.to("mps", dtype))
+            torch.testing.assert_close(actual.float().cpu(), expected, rtol=0, atol=1e-3)
 
     def test_byte_tensors_match_numpy_without_clipping(self):
         image = np.full((32, 48, 3), (12, 118, 230), np.uint8)

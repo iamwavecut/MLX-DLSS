@@ -1,0 +1,136 @@
+# Profiling native inference on Apple Silicon
+
+These measurements compare release builds on one M2 Max running macOS 27.2
+and MLX Swift 0.33.1. The baseline is [a19447e](https://github.com/iamwavecut/MLX-DLSS/commit/a19447ec64d30b506b9a224f88c3ebc16951177c).
+Use the same model packages, input and power settings for both builds.
+The figures include startup, motion, decode and encode. Other GPUs, codecs,
+clip lengths and desktop workloads can change them.
+
+## Whole video
+
+Median milliseconds per **input** frame over four runs per build. Each run
+starts a new process and renders the first 12 frames of a 1080p ProRes test
+pattern. SR and VSR produce 3840×2160 video. FG produces 23 frames at 2× and
+45 at 4×. The combined runs use Small with zero motion. The benchmark checks
+decoded pixels, frame counts, motion backend and scene resets.
+
+| Pipeline | Before (ms) | After (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| SR, zero motion | 783.36 | 120.75 | 6.49× |
+| SR, automatic motion | 836.92 | 158.02 | 5.30× |
+| VSR | 138.20 | 55.43 | 2.49× |
+| Small, zero motion | 116.10 | 114.12 | 1.02× |
+| HT, zero motion | 182.59 | 179.58 | 1.02× |
+| Small, automatic motion | 148.11 | 147.13 | 1.01× |
+| FG 2× | 44.00 | 42.99 | 1.02× |
+| FG 4× | 64.84 | 64.71 | 1.00× |
+| Small → FG | 133.20 | 132.19 | 1.01× |
+| FG → Small | 200.90 | 198.60 | 1.01× |
+
+All ten comparisons matched. The change to 4× frame generation made no
+measurable difference to end-to-end video time. A first pass gave 67.32 →
+68.50 ms during other local work. The table uses an isolated follow-up.
+Small gains in the combined pipelines are within ordinary desktop variation.
+
+## Where time and memory went
+
+- **DLSS SR.** Each projection used a sequence of eight-wide matrix products,
+  conversions and half additions. A SIMD group now holds a 16×16 tile and
+  rounds after each eight-wide product. The reduction order also matters for
+  normalization and attention. An ordinary full-width multiplication changes
+  the filter inputs. With synchronization after each stage, one warm frame
+  took about 3.8 ms to prepare, 38 ms across 11 blocks and 31 ms to reconstruct.
+- **RTX VSR.** One shader reads the 16 cubic samples, adds the shuffled
+  residual and quantizes RGB. Fusing multiply-adds initially changed 2,568
+  decoded RGB channels in a 12-frame clip. Disabling contraction and
+  reassociation restored the original rounding order. A second shader adds
+  the convolution bias in half and computes ELU with a precise exponential.
+  The faster exponential differed on 2,235 finite half inputs. The precise
+  one matched on all 63,488. With both shaders, the warm 1080p VSR graph
+  took 19.72 ms against 96.74 ms with both disabled. At 720p it took
+  9.42 ms against 43.34 ms. Each figure is the median of 12 evaluations.
+- **Neural rendering.** Store each 8×8 key tile transposed so that eight
+  query rows share that work. The one-head block took 8.53 → 7.82 ms at
+  1920×1088. The 16-head attention microbenchmark regressed by 0.008 ms at
+  60×36. The entire Small network took 64.63 → 62.42 ms, HT 119.53 → 116.10 ms
+  at 1920×1088. All 12 raw output digests matched across two networks,
+  two inputs and three sizes. Larger MLX command buffers slowed HT to 152 ms.
+- **Frame generation.** The second block already holds the interpolated coarse
+  prediction. Reusing those channels reduced synthesis from 10.94 to 10.78 ms
+  at 2× and from 30.47 to 29.58 ms at 4× in six paired runs on 1080p images.
+  Skipping zeros in the output weights did not consistently help. On PyTorch
+  MPS the three heads share one interpolated trunk. Combining their
+  convolutions changed output values, so they still run separately.
+
+Metal System Trace recorded the following counts for 12 frames, including
+setup. Peak allocation is the maximum reported by Metal for the process in
+decimal GB. This excludes other memory used by the process. Traces and
+synchronized stage timings are separate from the video benchmark.
+
+| Workload | Command buffers before → after | Peak Metal GB before → after |
+| --- | ---: | ---: |
+| SR, zero motion | 16,910 → 1,238 | 18.01 → 3.51 |
+| VSR | 1,010 → 224 | 3.29 → 1.25 |
+| Small, zero motion | 428 → 419 | 3.24 → 2.63 |
+
+## Lower-resolution rendering
+
+For a faster preview in the app, reduce **Processing scale** under **More**.
+The native `process-image` and `process-video` commands accept
+`--processing-scale 0.25` through `4` for neural rendering. The Swift live
+input uses [processingScale](live-rendering.md). The default remains 1.
+Below 1, the renderer resizes the difference between the network output and
+its input and adds it to the full-size source. An identity correction
+preserves the original image. Scale changes reset live history.
+
+This changes model output. In a separate 30-frame run on the 1080p pattern,
+Small with zero motion took 85.2 ms at 1×, 52.7 ms at 0.5× and 41.5 ms at
+0.25×. Decoded RGB PSNR against full processing was 32.1 and 29.4 dB.
+At 0.5× a different 720p clip gave only 28.0 dB. PSNR here measures agreement
+with this build at 1×. It does not measure perceptual quality.
+
+Reusing the previous correction on alternate frames in an offline simulation
+scored 43.5 dB on the 720p clip and 28.9 dB on the 1080p pattern. Individual
+channels missed by up to 252 out of 255. The renderer still processes every frame.
+
+## Reproduce
+
+Build each revision in its own checkout and prepare the matching
+`mlx.metallib` beside each executable as described in the [README](../README.md).
+Use Python 3 and FFmpeg. Supply the local packages for the cases you select.
+
+```sh
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 30 \
+  -c:v prores_ks -profile:v 1 -pix_fmt yuv422p10le /tmp/benchmark.mov
+python3 scripts/bench-media.py /tmp/benchmark.mov \
+  --baseline ../baseline/.build/release/mlxdlss --weights weights \
+  --cases sr-zero sr vsr small ht auto fg fg4 nr-fg fg-nr > /tmp/measurements.jsonl
+```
+
+The script reverses execution order on alternate rounds and exits nonzero
+for any mismatched case or short input. It writes one JSON record per case
+with all timings and decoded SHA-256 digests. The movie hash excludes audio,
+container metadata and timestamps. Use `--frames` for longer clips.
+
+For synchronized stage timings, run one build with `MLXDLSS_SR_PROFILE=1`,
+`MLXDLSS_VSR_PROFILE=1` or `MLXDLSS_FG_COMPILE=0 MLXDLSS_FG_PROFILE=1`.
+See [scripts/bench.sh](../scripts/bench.sh) for neural rendering. For GPU
+allocations and submissions use Instruments **Metal System Trace** on the
+same command without profiling flags. Keep the trace and model files local.
+
+To isolate changes, set `MLXDLSS_SR_PROJECTION=0` and `MLXDLSS_SR_FUSED=0`
+for the reference SR graph or `MLXDLSS_VSR_FUSED_OUTPUT=0` for the reference
+cubic composition. Set `MLXDLSS_VSR_ELU=0` for separate bias and ELU.
+Use `MLXDLSS_FG_FUSED_INPUTS=0` for separate FG inputs.
+Set `MLXDLSS_SR_MODEL` to a local SR package for the Swift test comparing
+raw float output across all eight phases and a reset.
+
+## Ideas tested
+
+[Idol MLX](https://github.com/ivanfioravanti/idol-sdk-mlx) inspired the
+key layout experiment. [Metal Flash Attention](https://github.com/philipturner/metal-flash-attention)
+and [MLX convolution dispatch](https://github.com/ml-explore/mlx/blob/main/mlx/backend/metal/conv.cpp)
+helped narrow the choices of tile size and register use.
+The [MiniMax H3 experiments](https://www.reddit.com/r/StableDiffusion/comments/1yfv254/custom_metal_kernels_make_the_minimax_h3_dit_1721/)
+suggested pairing interleaved timing with output checks. All measurements
+above come from MLX-DLSS.

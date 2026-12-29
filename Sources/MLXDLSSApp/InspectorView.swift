@@ -56,8 +56,8 @@ struct InspectorView: View {
         DisclosureGroup("More") {
           AdjustSlider(title: "Detail radius", value: $model.detailRadius, range: 0.5...64, neutral: 4,
             help: "Size of the detail the Detail control acts on, in pixels.")
-          AdjustSlider(title: "Processing scale", value: $model.processingScale, range: 1...4, neutral: 1,
-            help: "Runs the network at up to 4× the source size: more detail at higher cost.")
+          AdjustSlider(title: "Processing scale", value: $model.processingScale, range: 0.25...4, neutral: 1,
+            help: "Below 1× the network runs on a smaller image and applies its changes to the original. Above 1× it uses more pixels and takes longer.")
         }
       }
     } footer: {

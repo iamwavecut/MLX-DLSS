@@ -9,8 +9,14 @@ final class MediaOptionsTests: XCTestCase {
     options.frameLimit = 0
     XCTAssertThrowsError(try options.validate())
     options.frameLimit = nil
-    options.processingScale = .nan
-    XCTAssertThrowsError(try options.validate())
+    for scale: Float in [0.25, 0.5, 1, 4] {
+      options.processingScale = scale
+      XCTAssertNoThrow(try options.validate())
+    }
+    for scale: Float in [.nan, .infinity, 0.24, 4.01] {
+      options.processingScale = scale
+      XCTAssertThrowsError(try options.validate())
+    }
     XCTAssertThrowsError(try MediaProcessingOptions().validate())
   }
 

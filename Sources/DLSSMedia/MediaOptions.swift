@@ -24,6 +24,8 @@ public struct MediaProcessingOptions: Equatable, Sendable {
   public var temporal = true
   public var motion: MediaMotion = .automatic
   public var sceneCutThreshold: Float = 0.3
+  /// Neural rendering resolution relative to the source. Values below 1
+  /// trade model detail for speed and preserve the original source texture.
   public var processingScale: Float = 1
   public var detailStrength: Float = 1
   public var colourStrength: Float = 1
@@ -54,7 +56,7 @@ public struct MediaProcessingOptions: Equatable, Sendable {
     guard superResolutionWeights == nil || dlssSuperResolutionModel == nil else {
       throw MLXMediaError("Choose one upscaler: DLSS SR or RTX VSR")
     }
-    guard processingScale.isFinite, (1...4).contains(processingScale),
+    guard processingScale.isFinite, (0.25...4).contains(processingScale),
       detailStrength.isFinite, (0...8).contains(detailStrength),
       colourStrength.isFinite, (0...4).contains(colourStrength),
       detailRadius.isFinite, (0.5...64).contains(detailRadius),
