@@ -184,12 +184,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "all":
         from .extract_dlssnr_weights import list_rcdata_resources
 
-        out = args.output_dir; out.mkdir(parents=True, exist_ok=True)
-        print(f"dll sha256 {sha256_of(args.dll)}")
-        present = set(list_rcdata_resources(args.dll.read_bytes()))
+        try:
+            print(f"dll sha256 {sha256_of(args.dll)}")
+            present = set(list_rcdata_resources(args.dll.read_bytes()))
+        except (OSError, ValueError) as error:
+            print(f"Cannot read network resources from {args.dll}: {error}. "
+                  "Use the full nvngx_dlssnr.dll containing the model, not a loader.", file=sys.stderr)
+            return 2
         resources = [name for name in NETWORK_OUTPUTS if name in present]
         if not resources:
             print(f"no known network resource in {args.dll} (found {sorted(present)})", file=sys.stderr); return 2
+        out = args.output_dir
+        out.mkdir(parents=True, exist_ok=True)
         for resource in resources:
             stem, suffix = NETWORK_OUTPUTS[resource]
             packed = out / f"{stem}-packed.safetensors"; logical = out / f"{stem}-logical.safetensors"; mlx = out / f"{args.name}{suffix}.dlssmodel"
